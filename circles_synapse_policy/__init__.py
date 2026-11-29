@@ -34,8 +34,10 @@ one is stored, Synapse's ``on_new_event`` callback reports it to the services
 call, the time and, for a join, the call's intent (``audio`` or ``video``, from ``m.call.intent``);
 nothing else of the event's content. The services then ring the other person or tell
 them about a missed call. A 1on1 is a room whose create event names exactly one additional
-creator and whose joined members are those two people. Reports that fail are dropped: the
-phone's own ring still works.
+creator and whose joined members are those two people. A report that fails is retried for about
+15 seconds (a restart of the services), then dropped: the phone's own ring still works. A decline
+of a ring (``rtc.decline``, MSC4310) is reported too (room, user, time), so the services send no
+missed call for a declined one (Chat API 0.6.1).
 
 Disbanded Teams (Circles Chat API 0.6.0, spec decision 21): an admin's app disbands a Team with
 one state event ``com.circlescom.team.disbanded`` (state key ``""``, content
@@ -51,6 +53,7 @@ Nobody is removed and the history stays readable; the services delete the room 1
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping, Sequence
 import time
@@ -59,7 +62,7 @@ from typing import Any, Callable, Literal, Optional, Union
 
 logger = logging.getLogger(__name__)
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 #: Event types that count as sending a message.
 MESSAGE_TYPES = frozenset(
@@ -69,6 +72,11 @@ MESSAGE_TYPES = frozenset(
 SENDER_TTL = 60.0
 #: MatrixRTC call membership state events (MSC3401/MSC4143 and the stable name).
 CALL_MEMBER_TYPES = frozenset({"org.matrix.msc3401.call.member", "m.call.member"})
+#: MatrixRTC declines of a ring (MSC4310 and the stable name).
+CALL_DECLINE_TYPES = frozenset({"org.matrix.msc4310.rtc.decline", "m.rtc.decline"})
+#: Waits before each retry of a failed call report, in seconds (about 15 s in all, so a restart of
+#: the services doesn't lose the end of a call).
+REPORT_RETRIES = (1.0, 2.0, 4.0, 8.0)
 #: The only values of ``m.call.intent`` that are passed on.
 CALL_INTENTS = frozenset({"audio", "video"})
 #: The state event that disbands a Team (Chat API 0.6.0).
@@ -187,22 +195,38 @@ class CirclesPolicy:
             return (True, None)
 
     async def on_new_event(self, event: Any, state_events: Any) -> None:
-        """Reports a call membership change (Chat API 0.5.0); see the module's docstring."""
-        if event.type not in CALL_MEMBER_TYPES or getattr(event, "state_key", None) is None:
+        """Reports a call membership change (Chat API 0.5.0) or the callee's decline of a ring
+        (0.6.1); see the module's docstring."""
+        is_member = event.type in CALL_MEMBER_TYPES and getattr(event, "state_key", None) is not None
+        if not is_member and event.type not in CALL_DECLINE_TYPES:
             return
         try:
-            report = call_report(event, state_events)
+            report = call_report(event, state_events) if is_member else decline_report(event)
         except Exception as e:  # noqa: BLE001 - a malformed room never stops Synapse
             logger.warning("Circles call report skipped (%s)", type(e).__name__)
             return
-        try:
-            await self._api.http_client.post_json_get_json(
-                self._config.call_member_url,
-                report,
-                headers={"Authorization": [f"Bearer {self._config.token}"]},
-            )
-        except Exception as e:  # noqa: BLE001 - dropped, see the module's docstring
-            logger.warning("Circles call report failed (%s)", type(e).__name__)
+        for attempt, wait in enumerate((0.0, *REPORT_RETRIES)):
+            if wait:
+                await self._sleep(wait)
+            try:
+                await self._api.http_client.post_json_get_json(
+                    self._config.call_member_url,
+                    report,
+                    headers={"Authorization": [f"Bearer {self._config.token}"]},
+                )
+                if attempt:
+                    logger.info("Circles call report sent after %d retries", attempt)
+                return
+            except Exception as e:  # noqa: BLE001 - retried, then dropped
+                error = type(e).__name__
+        logger.warning("Circles call report failed (%s), dropped after retries", error)
+
+    async def _sleep(self, seconds: float) -> None:
+        sleep = getattr(self._api, "sleep", None)
+        if sleep is not None:
+            await sleep(seconds)
+        else:  # pragma: no cover - Synapse's ModuleApi has sleep
+            await asyncio.sleep(seconds)
 
 
 def _is_list(value: Any) -> bool:
@@ -330,3 +354,14 @@ def disband_allows(event: Any, state_events: Any) -> bool:
         and abs(ts - sent) <= DISBAND_TS_SLACK
         and _power(event.sender, entries) >= DISBAND_LEVEL
     )
+
+
+def decline_report(event: Any) -> dict[str, Any]:
+    """The report for a decline of a ring (Chat API 0.6.1): who declined, where and when; nothing
+    of the event's content."""
+    return {
+        "roomId": event.room_id,
+        "userId": event.sender,
+        "decline": True,
+        "ts": event.origin_server_ts,
+    }

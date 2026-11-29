@@ -50,6 +50,9 @@ class FakeApi:
     def register_third_party_rules_callbacks(self, **callbacks):
         self.callbacks.update(callbacks)
 
+    async def sleep(self, seconds):
+        self.slept = getattr(self, "slept", []) + [seconds]
+
 
 class Frozen(Mapping):
     """Like Synapse's event content since 1.164: an immutable mapping (its Rust JsonObject), not a
@@ -303,7 +306,8 @@ class CallReportTest(unittest.TestCase):
             CirclesPolicy.parse_config({**RAW, "call_member_url": CALL_URL}), api
         )
         asyncio.run(policy.on_new_event(call_event(A, "D1"), room()))
-        self.assertEqual(len(api.http_client.calls), 1)
+        # Tried once and retried four times, then dropped without raising.
+        self.assertEqual(len(api.http_client.calls), 5)
 
     def test_without_the_url_nothing_is_registered(self):
         _, api = PolicyTest.make(PolicyTest(), answer={})
@@ -392,3 +396,57 @@ class DisbandTest(unittest.TestCase):
         state = team()
         state[(DISBANDED, "")] = StateEvent(DISBANDED, "", ADMIN, {})
         self.assertEqual(self.allowed(Message(B), state), (True, None))
+
+
+class FlakyHttp(FakeHttp):
+    """Fails the first `fails` posts (e.g. the services restarting)."""
+
+    def __init__(self, fails):
+        super().__init__(answer={})
+        self.fails = fails
+
+    async def post_json_get_json(self, uri, body, headers=None):
+        self.calls.append((uri, body, headers))
+        if len(self.calls) <= self.fails:
+            raise RuntimeError("DNSLookupError")
+        return self.answer
+
+
+class Decline:
+    def __init__(self, sender, type="org.matrix.msc4310.rtc.decline"):
+        self.type, self.sender, self.room_id = type, sender, "!room"
+        self.origin_server_ts = 1700000002000
+        self.content = Frozen({"m.relates_to": {"rel_type": "m.reference", "event_id": "$n"}})
+
+
+class ReportRetryTest(unittest.TestCase):
+    def make(self, http):
+        api = FakeApi(http)
+        policy = CirclesPolicy(CirclesPolicy.parse_config({**RAW, "call_member_url": CALL_URL}), api)
+        return policy, api
+
+    def test_a_failed_report_is_retried_until_it_goes_through(self):
+        policy, api = self.make(FlakyHttp(fails=2))
+        asyncio.run(policy.on_new_event(call_event(A, "D1", joined=False), room()))
+        self.assertEqual(len(api.http_client.calls), 3)
+        self.assertEqual(api.slept, [1.0, 2.0])
+
+    def test_gives_up_after_about_15_seconds(self):
+        policy, api = self.make(FlakyHttp(fails=99))
+        asyncio.run(policy.on_new_event(call_event(A, "D1"), room()))
+        self.assertEqual(len(api.http_client.calls), 5)
+        self.assertEqual(sum(api.slept), 15.0)
+
+    def test_reports_a_decline_without_its_content(self):
+        policy, api = self.make(FakeHttp(answer={}))
+        for kind in ("org.matrix.msc4310.rtc.decline", "m.rtc.decline"):
+            asyncio.run(policy.on_new_event(Decline(B, type=kind), room()))
+        self.assertEqual(
+            [c[1] for c in api.http_client.calls],
+            [{"roomId": "!room", "userId": B, "decline": True, "ts": 1700000002000}] * 2,
+        )
+
+    def test_other_events_are_not_reported(self):
+        policy, api = self.make(FakeHttp(answer={}))
+        asyncio.run(policy.on_new_event(Message(B), room()))
+        self.assertEqual(api.http_client.calls, [])
