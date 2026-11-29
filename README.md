@@ -22,7 +22,10 @@ services: room, user, whether that user and, in a 1on1, the other person are in 
 time and, for a join, the call's intent (`audio` or `video`, from `m.call.intent`); nothing
 else of the event's content. The services ring the other person or tell them about a missed
 call. A 1on1 is a room whose create event names exactly one additional creator and whose joined
-members are those two people. Reports that fail are dropped.
+members are those two people. A report that fails is retried for about 15 seconds (a restart of
+the services), then dropped. A decline of a ring (`org.matrix.msc4310.rtc.decline`,
+`m.rtc.decline`) is reported too: room, user and time, so the services send no missed call for a
+declined ring (Chat API 0.6.1).
 
 Disbanded Teams (Circles Chat API 0.6.0): a Team admin's app disbands a Team with one state event
 `com.circlescom.team.disbanded` (state key `""`, content `{"by": <Matrix ID>, "ts": <ms>}`)
