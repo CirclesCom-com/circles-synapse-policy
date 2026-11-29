@@ -36,6 +36,15 @@ nothing else of the event's content. The services then ring the other person or 
 them about a missed call. A 1on1 is a room whose create event names exactly one additional
 creator and whose joined members are those two people. Reports that fail are dropped: the
 phone's own ring still works.
+
+Disbanded Teams (Circles Chat API 0.6.0, spec decision 21): an admin's app disbands a Team with
+one state event ``com.circlescom.team.disbanded`` (state key ``""``, content
+``{"by": <Matrix ID>, "ts": <ms>}``) instead of removing everyone. Synapse's
+``check_event_allowed`` callback then closes the room: it refuses every new event except a
+member's own leave, so messages, reactions, redactions, calls, invites, removals and state
+changes (removing or replacing the marker too) are refused. Only a room creator or a sender with
+power level 100 may set the marker, with ``by`` naming the sender. Nobody is removed and the
+history stays readable; the services delete the room 180 days after ``ts``.
 """
 
 from __future__ import annotations
@@ -48,7 +57,7 @@ from typing import Any, Callable, Literal, Optional, Union
 
 logger = logging.getLogger(__name__)
 
-__version__ = "0.3.2"
+__version__ = "0.4.0"
 
 #: Event types that count as sending a message.
 MESSAGE_TYPES = frozenset(
@@ -60,6 +69,10 @@ SENDER_TTL = 60.0
 CALL_MEMBER_TYPES = frozenset({"org.matrix.msc3401.call.member", "m.call.member"})
 #: The only values of ``m.call.intent`` that are passed on.
 CALL_INTENTS = frozenset({"audio", "video"})
+#: The state event that disbands a Team (Chat API 0.6.0).
+DISBANDED = "com.circlescom.team.disbanded"
+#: The power level needed to disband (a Team admin).
+DISBAND_LEVEL = 100
 
 NOT_SPAM: Literal["NOT_SPAM"] = "NOT_SPAM"
 
@@ -93,8 +106,10 @@ class CirclesPolicy:
         if config.sender_check_url:
             callbacks["check_event_for_spam"] = self.check_event_for_spam
         api.register_spam_checker_callbacks(**callbacks)
+        rules: dict[str, Any] = {"check_event_allowed": self.check_event_allowed}
         if config.call_member_url:
-            api.register_third_party_rules_callbacks(on_new_event=self.on_new_event)
+            rules["on_new_event"] = self.on_new_event
+        api.register_third_party_rules_callbacks(**rules)
 
     @staticmethod
     def parse_config(raw: dict[str, Any]) -> Config:
@@ -156,6 +171,16 @@ class CirclesPolicy:
             self._senders = {k: v for k, v in self._senders.items() if v[0] > now}
         self._senders[sender] = (now + SENDER_TTL, allowed)
         return allowed
+
+    async def check_event_allowed(
+        self, event: Any, state_events: Any
+    ) -> tuple[bool, Optional[dict[str, Any]]]:
+        """Closes a disbanded Team (Chat API 0.6.0); see the module's docstring."""
+        try:
+            return (disband_allows(event, state_events), None)
+        except Exception as e:  # noqa: BLE001 - a malformed room never stops Synapse
+            logger.warning("Circles disband check skipped (%s)", type(e).__name__)
+            return (True, None)
 
     async def on_new_event(self, event: Any, state_events: Any) -> None:
         """Reports a call membership change (Chat API 0.5.0); see the module's docstring."""
@@ -250,3 +275,50 @@ def call_report(event: Any, state_events: Any) -> dict[str, Any]:
     if intent in CALL_INTENTS and _in_call(event, event.origin_server_ts):
         report["intent"] = intent
     return report
+
+
+def _content(ev: Any) -> Mapping[str, Any]:
+    content = getattr(ev, "content", None)
+    return content if isinstance(content, Mapping) else {}
+
+
+def _disbanded(entries: Mapping[Any, Any]) -> bool:
+    marker = entries.get((DISBANDED, ""))
+    return marker is not None and bool(_content(marker))
+
+
+def _power(sender: str, entries: Mapping[Any, Any]) -> float:
+    """The sender's power level; a room creator's is unlimited (room version 12)."""
+    create = entries.get(("m.room.create", ""))
+    if create is not None:
+        extra = _content(create).get("additional_creators")
+        creators = {create.sender, *(extra if _is_list(extra) else ())}
+        if sender in creators:
+            return float("inf")
+    levels = _content(entries.get(("m.room.power_levels", "")))
+    users = levels.get("users")
+    level = users.get(sender) if isinstance(users, Mapping) else None
+    if level is None:
+        level = levels.get("users_default", 0)
+    return level if isinstance(level, (int, float)) else 0
+
+
+def disband_allows(event: Any, state_events: Any) -> bool:
+    """Whether ``event`` may be stored, as far as disbanding a Team is concerned."""
+    entries = dict(state_events.items()) if state_events else {}
+    if _disbanded(entries):
+        # Closed: only a member's own leave.
+        return (
+            event.type == "m.room.member"
+            and getattr(event, "state_key", None) == event.sender
+            and _content(event).get("membership") == "leave"
+        )
+    if event.type != DISBANDED:
+        return True
+    content = _content(event)
+    return (
+        getattr(event, "state_key", None) == ""
+        and content.get("by") == event.sender
+        and isinstance(content.get("ts"), int)
+        and _power(event.sender, entries) >= DISBAND_LEVEL
+    )
