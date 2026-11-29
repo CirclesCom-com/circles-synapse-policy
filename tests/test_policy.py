@@ -306,7 +306,8 @@ class CallReportTest(unittest.TestCase):
             CirclesPolicy.parse_config({**RAW, "call_member_url": CALL_URL}), api
         )
         asyncio.run(policy.on_new_event(call_event(A, "D1"), room()))
-        self.assertEqual(len(api.http_client.calls), 1)
+        # Tried once and retried four times, then dropped without raising.
+        self.assertEqual(len(api.http_client.calls), 5)
 
     def test_without_the_url_nothing_is_registered(self):
         _, api = PolicyTest.make(PolicyTest(), answer={})
