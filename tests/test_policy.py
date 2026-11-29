@@ -329,8 +329,8 @@ def team(levels=None, marker=None, members=(A, B, C, ADMIN)):
     return state
 
 
-def disband(sender, by=None, ts=1700000000000):
-    return StateEvent(DISBANDED, "", sender, {"by": by or sender, "ts": ts})
+def disband(sender, by=None, ts=1700000000000, sent=1700000000000):
+    return StateEvent(DISBANDED, "", sender, {"by": by or sender, "ts": ts}, ts=sent)
 
 
 class Message:
@@ -357,6 +357,11 @@ class DisbandTest(unittest.TestCase):
         self.assertEqual(self.allowed(disband(C), team()), (False, None))  # default 0
         self.assertEqual(self.allowed(disband(ADMIN, by=B), team()), (False, None))
         self.assertEqual(self.allowed(disband(ADMIN, ts="soon"), team()), (False, None))
+        # ts can't be backdated (the 180 days count from it), nor set ahead.
+        day = 24 * 3600 * 1000
+        self.assertEqual(self.allowed(disband(ADMIN, ts=1700000000000 - day), team()), (False, None))
+        self.assertEqual(self.allowed(disband(ADMIN, ts=1700000000000 + day), team()), (False, None))
+        self.assertEqual(self.allowed(disband(ADMIN, ts=1700000000000 - 60000), team()), (True, None))
         bad_key = StateEvent(DISBANDED, "x", ADMIN, {"by": ADMIN, "ts": 1})
         self.assertEqual(self.allowed(bad_key, team()), (False, None))
 

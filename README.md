@@ -29,7 +29,8 @@ Disbanded Teams (Circles Chat API 0.6.0): a Team admin's app disbands a Team wit
 instead of removing everyone. Synapse's `check_event_allowed` callback then refuses every new
 event in that room except a member's own leave: no messages, reactions, redactions, calls,
 invites, removals or state changes, and the marker can't be removed or replaced. Only a room
-creator or a sender with power level 100 may set it, with `by` naming the sender. Nobody is
+creator or a sender with power level 100 may set it, with `by` naming the sender and `ts`
+within 5 minutes of the server's own time for the event (so it can't be backdated). Nobody is
 removed and the history stays readable; the Circles services delete the room 180 days after `ts`.
 This rule needs no configuration.
 

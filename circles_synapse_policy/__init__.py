@@ -43,8 +43,10 @@ one state event ``com.circlescom.team.disbanded`` (state key ``""``, content
 ``check_event_allowed`` callback then closes the room: it refuses every new event except a
 member's own leave, so messages, reactions, redactions, calls, invites, removals and state
 changes (removing or replacing the marker too) are refused. Only a room creator or a sender with
-power level 100 may set the marker, with ``by`` naming the sender. Nobody is removed and the
-history stays readable; the services delete the room 180 days after ``ts``.
+power level 100 may set the marker, with ``by`` naming the sender and ``ts`` within 5 minutes of
+the server's own time for the event (the 180 days count from it, so it can't be backdated).
+Nobody is removed and the history stays readable; the services delete the room 180 days after
+``ts``.
 """
 
 from __future__ import annotations
@@ -57,7 +59,7 @@ from typing import Any, Callable, Literal, Optional, Union
 
 logger = logging.getLogger(__name__)
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 #: Event types that count as sending a message.
 MESSAGE_TYPES = frozenset(
@@ -73,6 +75,8 @@ CALL_INTENTS = frozenset({"audio", "video"})
 DISBANDED = "com.circlescom.team.disbanded"
 #: The power level needed to disband (a Team admin).
 DISBAND_LEVEL = 100
+#: How far the marker's ``ts`` may be from the server's time for the event, in milliseconds.
+DISBAND_TS_SLACK = 5 * 60 * 1000
 
 NOT_SPAM: Literal["NOT_SPAM"] = "NOT_SPAM"
 
@@ -316,9 +320,13 @@ def disband_allows(event: Any, state_events: Any) -> bool:
     if event.type != DISBANDED:
         return True
     content = _content(event)
+    ts, sent = content.get("ts"), getattr(event, "origin_server_ts", None)
     return (
         getattr(event, "state_key", None) == ""
         and content.get("by") == event.sender
-        and isinstance(content.get("ts"), int)
+        and isinstance(ts, int)
+        and not isinstance(ts, bool)
+        and isinstance(sent, int)
+        and abs(ts - sent) <= DISBAND_TS_SLACK
         and _power(event.sender, entries) >= DISBAND_LEVEL
     )
