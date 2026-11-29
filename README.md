@@ -24,6 +24,15 @@ else of the event's content. The services ring the other person or tell them abo
 call. A 1on1 is a room whose create event names exactly one additional creator and whose joined
 members are those two people. Reports that fail are dropped.
 
+Disbanded Teams (Circles Chat API 0.6.0): a Team admin's app disbands a Team with one state event
+`com.circlescom.team.disbanded` (state key `""`, content `{"by": <Matrix ID>, "ts": <ms>}`)
+instead of removing everyone. Synapse's `check_event_allowed` callback then refuses every new
+event in that room except a member's own leave: no messages, reactions, redactions, calls,
+invites, removals or state changes, and the marker can't be removed or replaced. Only a room
+creator or a sender with power level 100 may set it, with `by` naming the sender. Nobody is
+removed and the history stays readable; the Circles services delete the room 180 days after `ts`.
+This rule needs no configuration.
+
 ## Configuration (homeserver.yaml)
 
 ```yaml

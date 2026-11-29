@@ -2,7 +2,14 @@ import asyncio
 import unittest
 from collections.abc import Mapping
 
-from circles_synapse_policy import FORBIDDEN, NOT_SPAM, SENDER_TTL, CirclesPolicy, call_report
+from circles_synapse_policy import (
+    DISBANDED,
+    FORBIDDEN,
+    NOT_SPAM,
+    SENDER_TTL,
+    CirclesPolicy,
+    call_report,
+)
 
 
 class FakeHttp:
@@ -110,7 +117,13 @@ class PolicyTest(unittest.TestCase):
 
     def test_registers_the_invite_callback(self):
         policy, api = self.make(answer={"allow": True})
-        self.assertEqual(api.callbacks, {"user_may_invite": policy.user_may_invite})
+        self.assertEqual(
+            api.callbacks,
+            {
+                "user_may_invite": policy.user_may_invite,
+                "check_event_allowed": policy.check_event_allowed,
+            },
+        )
 
     def test_registers_the_message_callback_with_a_sender_check_url(self):
         policy, api = self.with_sender_check(answer={"allow": True})
@@ -119,6 +132,7 @@ class PolicyTest(unittest.TestCase):
             {
                 "user_may_invite": policy.user_may_invite,
                 "check_event_for_spam": policy.check_event_for_spam,
+                "check_event_allowed": policy.check_event_allowed,
             },
         )
 
@@ -299,3 +313,77 @@ class CallReportTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             CirclesPolicy.parse_config({**RAW, "call_member_url": "api:3000"})
 
+
+
+ADMIN = "@admin:circlescom.com"
+
+
+def team(levels=None, marker=None, members=(A, B, C, ADMIN)):
+    """A Team: created by A (room version 12, no additional creators), ADMIN at power level 100."""
+    state = room(creator=A, additional=(), members=members)
+    state[("m.room.power_levels", "")] = StateEvent(
+        "m.room.power_levels", "", A, {"users": levels or {ADMIN: 100, B: 50}, "users_default": 0}
+    )
+    if marker is not None:
+        state[(DISBANDED, "")] = StateEvent(DISBANDED, "", marker, {"by": marker, "ts": 1700000000000})
+    return state
+
+
+def disband(sender, by=None, ts=1700000000000):
+    return StateEvent(DISBANDED, "", sender, {"by": by or sender, "ts": ts})
+
+
+class Message:
+    def __init__(self, sender, type="m.room.encrypted"):
+        self.type, self.sender, self.room_id = type, sender, "!room"
+        self.content = Frozen({"ciphertext": "x"})
+
+
+def member(sender, target, membership):
+    return StateEvent("m.room.member", target, sender, {"membership": membership})
+
+
+class DisbandTest(unittest.TestCase):
+    def allowed(self, event, state):
+        policy, _ = PolicyTest.make(PolicyTest(), answer={})
+        return asyncio.run(policy.check_event_allowed(event, state))
+
+    def test_an_admin_or_the_creator_may_disband(self):
+        self.assertEqual(self.allowed(disband(ADMIN), team()), (True, None))
+        self.assertEqual(self.allowed(disband(A), team()), (True, None))
+
+    def test_nobody_else_may_and_the_marker_must_name_its_sender(self):
+        self.assertEqual(self.allowed(disband(B), team()), (False, None))  # level 50
+        self.assertEqual(self.allowed(disband(C), team()), (False, None))  # default 0
+        self.assertEqual(self.allowed(disband(ADMIN, by=B), team()), (False, None))
+        self.assertEqual(self.allowed(disband(ADMIN, ts="soon"), team()), (False, None))
+        bad_key = StateEvent(DISBANDED, "x", ADMIN, {"by": ADMIN, "ts": 1})
+        self.assertEqual(self.allowed(bad_key, team()), (False, None))
+
+    def test_a_disbanded_team_refuses_everything_but_a_member_s_own_leave(self):
+        closed = team(marker=ADMIN)
+        self.assertEqual(self.allowed(member(B, B, "leave"), closed), (True, None))
+        for event in (
+            Message(B),
+            Message(ADMIN, type="m.reaction"),
+            Message(ADMIN, type="m.room.redaction"),
+            call_event(B, "D1"),
+            member(ADMIN, B, "leave"),  # removing someone
+            member(ADMIN, "@new:circlescom.com", "invite"),
+            member(C, C, "join"),
+            StateEvent("m.room.name", "", ADMIN, {"name": "New"}),
+            StateEvent(DISBANDED, "", ADMIN, {}),  # removing the marker
+            disband(A),  # replacing it
+        ):
+            with self.subTest(event=getattr(event, "type", None)):
+                self.assertEqual(self.allowed(event, closed), (False, None))
+
+    def test_other_rooms_are_unaffected(self):
+        self.assertEqual(self.allowed(Message(C), team()), (True, None))
+        self.assertEqual(self.allowed(member(ADMIN, B, "leave"), team()), (True, None))
+        self.assertEqual(self.allowed(Message(A), {}), (True, None))
+
+    def test_an_empty_marker_does_not_close_the_room(self):
+        state = team()
+        state[(DISBANDED, "")] = StateEvent(DISBANDED, "", ADMIN, {})
+        self.assertEqual(self.allowed(Message(B), state), (True, None))
