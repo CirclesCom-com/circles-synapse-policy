@@ -124,6 +124,7 @@ class PolicyTest(unittest.TestCase):
             api.callbacks,
             {
                 "user_may_invite": policy.user_may_invite,
+                "user_may_create_room": policy.user_may_create_room,
                 "check_event_allowed": policy.check_event_allowed,
             },
         )
@@ -134,6 +135,7 @@ class PolicyTest(unittest.TestCase):
             api.callbacks,
             {
                 "user_may_invite": policy.user_may_invite,
+                "user_may_create_room": policy.user_may_create_room,
                 "check_event_for_spam": policy.check_event_for_spam,
                 "check_event_allowed": policy.check_event_allowed,
             },
@@ -450,3 +452,116 @@ class ReportRetryTest(unittest.TestCase):
         policy, api = self.make(FakeHttp(answer={}))
         asyncio.run(policy.on_new_event(Message(B), room()))
         self.assertEqual(api.http_client.calls, [])
+
+
+class Txn:
+    """A cursor over Synapse's local_current_membership: {(room, user): membership}."""
+
+    def __init__(self, members):
+        self.members, self.rows = members, []
+
+    def execute(self, sql, args):
+        a, b, *allowed = args
+        rooms = {r for (r, u), m in self.members.items() if u == a and m in allowed[:2]}
+        self.rows = [
+            (r,) for r in sorted(rooms) if self.members.get((r, b)) in allowed[2:]
+        ]
+
+    def __iter__(self):
+        return iter(self.rows)
+
+
+class RoomsApi(FakeApi):
+    def __init__(self, members=None, creates=None, error=None):
+        super().__init__(FakeHttp({"allow": True}))
+        self.members, self.creates, self.error = members or {}, creates or {}, error
+
+    async def run_db_interaction(self, desc, func, *args):
+        if self.error:
+            raise self.error
+        return func(Txn(self.members), *args)
+
+    async def get_room_state(self, room_id, event_filter=None):
+        create = self.creates.get(room_id)
+        return {("m.room.create", ""): create} if create else {}
+
+
+A, B, C = "@a:circlescom.com", "@b:circlescom.com", "@c:circlescom.com"
+
+
+def one_on_one(sender, other, room="!dm"):
+    return StateEvent("m.room.create", "", sender, {"additional_creators": [other]}, room_id=room)
+
+
+class OneOnOnePerPairTest(unittest.TestCase):
+    def policy(self, **kw):
+        api = RoomsApi(**kw)
+        return CirclesPolicy(CirclesPolicy.parse_config(RAW), api), api
+
+    def create(self, policy, user, config):
+        return asyncio.run(policy.user_may_create_room(user, config))
+
+    def test_registers_the_callback(self):
+        _, api = self.policy()
+        self.assertIn("user_may_create_room", api.callbacks)
+
+    def test_a_second_1on1_is_refused_with_the_existing_room(self):
+        policy, _ = self.policy(
+            members={("!dm", A): "join", ("!dm", B): "join"}, creates={"!dm": one_on_one(B, A)}
+        )
+        for config in (
+            {"preset": "trusted_private_chat", "is_direct": True, "invite": [B]},
+            {"creation_content": {"additional_creators": [B]}, "invite": [B]},
+        ):
+            self.assertEqual(
+                self.create(policy, A, config),
+                (FORBIDDEN, {"circles_code": "one_1on1_per_pair", "room_id": "!dm"}),
+            )
+
+    def test_an_open_invite_counts_too(self):
+        policy, _ = self.policy(
+            members={("!dm", A): "invite", ("!dm", B): "join"}, creates={"!dm": one_on_one(B, A)}
+        )
+        config = {"preset": "trusted_private_chat", "invite": [B]}
+        self.assertEqual(self.create(policy, A, config)[1]["room_id"], "!dm")
+
+    def test_the_first_1on1_and_one_with_someone_else_are_created(self):
+        policy, _ = self.policy(
+            members={("!dm", A): "join", ("!dm", C): "join"}, creates={"!dm": one_on_one(A, C)}
+        )
+        self.assertEqual(self.create(policy, A, {"preset": "trusted_private_chat", "invite": [B]}), NOT_SPAM)
+
+    def test_teams_and_other_rooms_are_not_affected(self):
+        policy, api = self.policy(
+            members={("!dm", A): "join", ("!dm", B): "join"}, creates={"!dm": one_on_one(A, B)}
+        )
+        for config in (
+            {"preset": "private_chat", "name": "Team", "invite": [B]},
+            {"preset": "private_chat", "invite": [B]},
+            {"preset": "trusted_private_chat", "invite": [B, C]},
+            {"preset": "trusted_private_chat"},
+            {},
+            None,
+        ):
+            self.assertEqual(self.create(policy, A, config), NOT_SPAM, config)
+
+    def test_a_shared_team_is_no_1on1(self):
+        team = StateEvent("m.room.create", "", A, {}, room_id="!team")
+        both = StateEvent("m.room.create", "", A, {"additional_creators": [B, C]}, room_id="!three")
+        policy, _ = self.policy(
+            members={(r, u): "join" for r in ("!team", "!three") for u in (A, B)},
+            creates={"!team": team, "!three": both},
+        )
+        self.assertEqual(self.create(policy, A, {"preset": "trusted_private_chat", "invite": [B]}), NOT_SPAM)
+
+    def test_a_deleted_or_left_1on1_allows_a_new_one(self):
+        # Deleted: no rows at all. Left: the other person's membership is leave.
+        for members in ({}, {("!dm", A): "join", ("!dm", B): "leave"}, {("!dm", A): "leave", ("!dm", B): "join"}):
+            policy, _ = self.policy(members=members, creates={"!dm": one_on_one(A, B)})
+            self.assertEqual(
+                self.create(policy, A, {"preset": "trusted_private_chat", "invite": [B]}), NOT_SPAM
+            )
+
+    def test_fails_open(self):
+        policy, _ = self.policy(error=RuntimeError("db"))
+        self.assertEqual(self.create(policy, A, {"preset": "trusted_private_chat", "invite": [B]}), NOT_SPAM)

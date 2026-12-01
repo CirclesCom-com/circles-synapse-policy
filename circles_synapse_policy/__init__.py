@@ -49,6 +49,16 @@ power level 100 may set the marker, with ``by`` naming the sender and ``ts`` wit
 the server's own time for the event (the 180 days count from it, so it can't be backdated).
 Nobody is removed and the history stays readable; the services delete the room 180 days after
 ``ts``.
+
+One 1on1 per pair (spec decision 30, Chat API 0.6.2): Synapse's ``user_may_create_room`` callback
+refuses a new 1on1 while the two people already share one, with ``M_FORBIDDEN``,
+``"circles_code": "one_1on1_per_pair"`` and the existing ``room_id``, so the app opens that room
+instead. A new 1on1 is a createRoom request whose ``additional_creators`` name exactly one other
+person, or with the ``trusted_private_chat`` preset and exactly one other person invited. An
+existing one is a room whose create event names exactly those two people (as above) and in which
+both are still joined or invited; a 1on1 one of them has left, or that was deleted, doesn't count,
+so a new one can be started. Teams and every other room are not affected. If the lookup fails,
+the room is created (fail open): a duplicate does less harm than a chat that can't be started.
 """
 
 from __future__ import annotations
@@ -62,7 +72,7 @@ from typing import Any, Callable, Literal, Optional, Union
 
 logger = logging.getLogger(__name__)
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 #: Event types that count as sending a message.
 MESSAGE_TYPES = frozenset(
@@ -85,6 +95,11 @@ DISBANDED = "com.circlescom.team.disbanded"
 DISBAND_LEVEL = 100
 #: How far the marker's ``ts`` may be from the server's time for the event, in milliseconds.
 DISBAND_TS_SLACK = 5 * 60 * 1000
+
+#: The createRoom preset of a 1on1 (room version 12).
+TRUSTED_PRESET = "trusted_private_chat"
+#: Memberships that keep a 1on1 in use.
+IN_ROOM = ("join", "invite")
 
 NOT_SPAM: Literal["NOT_SPAM"] = "NOT_SPAM"
 
@@ -114,7 +129,10 @@ class CirclesPolicy:
         self._api = api
         self._clock = clock
         self._senders: dict[str, tuple[float, bool]] = {}
-        callbacks: dict[str, Any] = {"user_may_invite": self.user_may_invite}
+        callbacks: dict[str, Any] = {
+            "user_may_invite": self.user_may_invite,
+            "user_may_create_room": self.user_may_create_room,
+        }
         if config.sender_check_url:
             callbacks["check_event_for_spam"] = self.check_event_for_spam
         api.register_spam_checker_callbacks(**callbacks)
@@ -156,6 +174,33 @@ class CirclesPolicy:
         if isinstance(answer, dict) and answer.get("allow") is True:
             return NOT_SPAM
         return FORBIDDEN
+
+    async def user_may_create_room(
+        self, user_id: str, room_config: Any
+    ) -> Union[Literal["NOT_SPAM"], Any]:
+        """One 1on1 per pair (spec decision 30); see the module's docstring."""
+        peer = new_1on1_peer(user_id, room_config)
+        if peer is None:
+            return NOT_SPAM
+        try:
+            existing = await self._existing_1on1(user_id, peer)
+        except Exception as e:  # noqa: BLE001 - fail open, see the module's docstring
+            logger.warning("Circles 1on1 check failed (%s); room created", type(e).__name__)
+            return NOT_SPAM
+        if existing is None:
+            return NOT_SPAM
+        return (FORBIDDEN, {"circles_code": "one_1on1_per_pair", "room_id": existing})
+
+    async def _existing_1on1(self, user_id: str, peer: str) -> Optional[str]:
+        rooms = await self._api.run_db_interaction(
+            "circles_shared_rooms", _shared_rooms, user_id, peer
+        )
+        for room_id in sorted(rooms):
+            state = await self._api.get_room_state(room_id, [("m.room.create", "")])
+            create = state.get(("m.room.create", ""))
+            if create is not None and is_1on1_of(create, user_id, peer):
+                return room_id
+        return None
 
     async def check_event_for_spam(self, event: Any) -> Union[Literal["NOT_SPAM"], Any]:
         if event.type not in MESSAGE_TYPES or getattr(event, "is_state", lambda: False)():
@@ -365,3 +410,40 @@ def decline_report(event: Any) -> dict[str, Any]:
         "decline": True,
         "ts": event.origin_server_ts,
     }
+
+
+def new_1on1_peer(creator: str, room_config: Any) -> Optional[str]:
+    """The other person of a createRoom request that makes a 1on1, else None."""
+    if not isinstance(room_config, Mapping):
+        return None
+    others: set[str] = set()
+    creation = room_config.get("creation_content")
+    extra = creation.get("additional_creators") if isinstance(creation, Mapping) else None
+    if _is_list(extra):
+        others.update(x for x in extra if isinstance(x, str))
+    if room_config.get("preset") == TRUSTED_PRESET:
+        invite = room_config.get("invite")
+        if _is_list(invite):
+            others.update(x for x in invite if isinstance(x, str))
+    others.discard(creator)
+    return next(iter(others)) if len(others) == 1 else None
+
+
+def is_1on1_of(create: Any, a: str, b: str) -> bool:
+    """Whether a room's create event makes it the 1on1 of a and b."""
+    extra = _content(create).get("additional_creators")
+    if not _is_list(extra) or len(extra) != 1:
+        return False
+    return {getattr(create, "sender", None), extra[0]} == {a, b}
+
+
+def _shared_rooms(txn: Any, a: str, b: str) -> list[str]:
+    """Rooms in which both a and b are joined or invited (Synapse's own table, read only)."""
+    txn.execute(
+        "SELECT x.room_id FROM local_current_membership AS x"
+        " JOIN local_current_membership AS y ON x.room_id = y.room_id"
+        " WHERE x.user_id = ? AND y.user_id = ?"
+        " AND x.membership IN (?, ?) AND y.membership IN (?, ?)",
+        (a, b, *IN_ROOM, *IN_ROOM),
+    )
+    return [row[0] for row in txn]
