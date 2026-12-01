@@ -37,6 +37,16 @@ within 5 minutes of the server's own time for the event (so it can't be backdate
 removed and the history stays readable; the Circles services delete the room 180 days after `ts`.
 This rule needs no configuration.
 
+One 1on1 per pair (Circles Chat API 0.6.2): Synapse's `user_may_create_room` callback refuses a
+new 1on1 while the two people already share one, with `M_FORBIDDEN`,
+`"circles_code": "one_1on1_per_pair"` and the existing `room_id`, so the app opens that room
+instead. A new 1on1 is a createRoom request whose `additional_creators` name exactly one other
+person, or with the `trusted_private_chat` preset and exactly one other person invited. An
+existing one is a room whose create event names exactly those two people and in which both are
+still joined or invited; one that either of them has left, or that was deleted, doesn't count.
+Teams and other rooms are not affected. If the lookup fails, the room is created (fail open).
+This rule needs no configuration.
+
 ## Configuration (homeserver.yaml)
 
 ```yaml
