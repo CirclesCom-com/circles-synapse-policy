@@ -27,6 +27,12 @@ the services), then dropped. A decline of a ring (`org.matrix.msc4310.rtc.declin
 `m.rtc.decline`) is reported too: room, user and time, so the services send no missed call for a
 declined ring (Chat API 0.6.1).
 
+Call rooms (Circles Chat API 0.8.0): with `room_create_check_url` set, a createRoom request for a
+call room (`m.room.create` `type` `com.circlescom.call_room`) is passed to the services (without
+its invite list) and refused unless they allow it; with `join_check_url` set, every join is checked,
+so a person rung into a call room can't join after the ring. Leaving a call room oneself is
+reported like a decline.
+
 Disbanded Teams (Circles Chat API 0.6.0): a Team admin's app disbands a Team with one state event
 `com.circlescom.team.disbanded` (state key `""`, content `{"by": <Matrix ID>, "ts": <ms>}`)
 instead of removing everyone. Synapse's `check_event_allowed` callback then refuses every new
@@ -56,6 +62,8 @@ modules:
       check_url: http://api:3000/internal/chat/v1/invite-check
       sender_check_url: http://api:3000/internal/chat/v1/sender-check  # optional
       call_member_url: http://api:3000/internal/chat/v1/call-member  # optional
+      room_create_check_url: http://api:3000/internal/chat/v1/room-create-check  # optional
+      join_check_url: http://api:3000/internal/chat/v1/join-check  # optional
       token: <shared secret, at least 32 characters>
 ```
 

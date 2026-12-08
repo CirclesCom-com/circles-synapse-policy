@@ -59,6 +59,15 @@ existing one is a room whose create event names exactly those two people (as abo
 both are still joined or invited; a 1on1 one of them has left, or that was deleted, doesn't count,
 so a new one can be started. Teams and every other room are not affected. If the lookup fails,
 the room is created (fail open): a duplicate does less harm than a chat that can't be started.
+
+Call rooms (Chat API 0.8.0): "Hinzufügen" moves a call into a hidden call room, a room whose
+``m.room.create`` has ``type`` ``com.circlescom.call_room``. ``user_may_create_room`` asks the
+services (``room_create_check_url``) whether the creator may make one: only with the contract's
+fixed body and a live call grant. If they can't be asked, the room is refused (fail closed: the app
+then stays in its call). ``user_may_join_room`` asks them (``join_check_url``) about every join, so
+that a person rung into a call room can't join once the ring is over; if they can't be asked, the
+join goes through (Synapse's own rules still need an invite). Leaving a call room oneself is
+reported like a decline (room, user, time), so a rejected ring counts as declined, not missed.
 """
 
 from __future__ import annotations
@@ -72,7 +81,7 @@ from typing import Any, Callable, Literal, Optional, Union
 
 logger = logging.getLogger(__name__)
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 #: Event types that count as sending a message.
 MESSAGE_TYPES = frozenset(
@@ -95,6 +104,13 @@ DISBANDED = "com.circlescom.team.disbanded"
 DISBAND_LEVEL = 100
 #: How far the marker's ``ts`` may be from the server's time for the event, in milliseconds.
 DISBAND_TS_SLACK = 5 * 60 * 1000
+
+#: The ``type`` in a call room's ``m.room.create`` (Chat API 0.8.0).
+CALL_ROOM_TYPE = "com.circlescom.call_room"
+#: What of a call room's createRoom request is passed to the services (no invite list).
+CALL_ROOM_FIELDS = (
+    "creation_content", "preset", "visibility", "name", "topic", "room_alias_name", "initial_state",
+)
 
 #: The createRoom preset of a 1on1 (room version 12).
 TRUSTED_PRESET = "trusted_private_chat"
@@ -121,6 +137,10 @@ class Config:
     sender_check_url: Optional[str] = None
     #: e.g. http://api:3000/internal/chat/v1/call-member; without it, calls aren't reported
     call_member_url: Optional[str] = None
+    #: e.g. http://api:3000/internal/chat/v1/room-create-check; without it, call rooms aren't checked
+    room_create_check_url: Optional[str] = None
+    #: e.g. http://api:3000/internal/chat/v1/join-check; without it, joins aren't checked
+    join_check_url: Optional[str] = None
 
 
 class CirclesPolicy:
@@ -135,6 +155,8 @@ class CirclesPolicy:
         }
         if config.sender_check_url:
             callbacks["check_event_for_spam"] = self.check_event_for_spam
+        if config.join_check_url:
+            callbacks["user_may_join_room"] = self.user_may_join_room
         api.register_spam_checker_callbacks(**callbacks)
         rules: dict[str, Any] = {"check_event_allowed": self.check_event_allowed}
         if config.call_member_url:
@@ -150,7 +172,7 @@ class CirclesPolicy:
         if not isinstance(token, str) or len(token) < 32:
             raise ValueError("circles_synapse_policy: token must be at least 32 characters")
         optional: dict[str, Optional[str]] = {}
-        for key in ("sender_check_url", "call_member_url"):
+        for key in ("sender_check_url", "call_member_url", "room_create_check_url", "join_check_url"):
             value = raw.get(key)
             if value is not None and (
                 not isinstance(value, str) or not value.startswith(("http://", "https://"))
@@ -178,7 +200,11 @@ class CirclesPolicy:
     async def user_may_create_room(
         self, user_id: str, room_config: Any
     ) -> Union[Literal["NOT_SPAM"], Any]:
-        """One 1on1 per pair (spec decision 30); see the module's docstring."""
+        """One 1on1 per pair (spec decision 30) and call rooms (Chat API 0.8.0); see the module's
+        docstring."""
+        call_room = call_room_config(room_config)
+        if call_room is not None:
+            return await self._call_room_allowed(user_id, call_room)
         peer = new_1on1_peer(user_id, room_config)
         if peer is None:
             return NOT_SPAM
@@ -190,6 +216,43 @@ class CirclesPolicy:
         if existing is None:
             return NOT_SPAM
         return (FORBIDDEN, {"circles_code": "one_1on1_per_pair", "room_id": existing})
+
+    async def _call_room_allowed(
+        self, user_id: str, config: dict[str, Any]
+    ) -> Union[Literal["NOT_SPAM"], Any]:
+        """A call room only as the services allow (fail closed: the app then stays in its call)."""
+        if not self._config.room_create_check_url:
+            return NOT_SPAM
+        try:
+            answer = await self._api.http_client.post_json_get_json(
+                self._config.room_create_check_url,
+                {"creator": user_id, "config": config},
+                headers={"Authorization": [f"Bearer {self._config.token}"]},
+            )
+        except Exception as e:  # noqa: BLE001 - fail closed for call rooms
+            logger.warning("Circles call room check failed (%s); refused", type(e).__name__)
+            return FORBIDDEN
+        if isinstance(answer, dict) and answer.get("allow") is True:
+            return NOT_SPAM
+        return (FORBIDDEN, {"circles_code": "call_room_refused"})
+
+    async def user_may_join_room(
+        self, user_id: str, room_id: str, is_invited: bool
+    ) -> Union[Literal["NOT_SPAM"], Any]:
+        """No join into a call room after the ring (Chat API 0.8.0); fails open, since Synapse's
+        own rules (an invite is needed) still apply."""
+        try:
+            answer = await self._api.http_client.post_json_get_json(
+                self._config.join_check_url,
+                {"userId": user_id, "roomId": room_id},
+                headers={"Authorization": [f"Bearer {self._config.token}"]},
+            )
+        except Exception as e:  # noqa: BLE001 - fail open, see above
+            logger.warning("Circles join check failed (%s); join let through", type(e).__name__)
+            return NOT_SPAM
+        if isinstance(answer, dict) and answer.get("allow") is False:
+            return (FORBIDDEN, {"circles_code": "call_ring_over"})
+        return NOT_SPAM
 
     async def _existing_1on1(self, user_id: str, peer: str) -> Optional[str]:
         rooms = await self._api.run_db_interaction(
@@ -243,7 +306,8 @@ class CirclesPolicy:
         """Reports a call membership change (Chat API 0.5.0) or the callee's decline of a ring
         (0.6.1); see the module's docstring."""
         is_member = event.type in CALL_MEMBER_TYPES and getattr(event, "state_key", None) is not None
-        if not is_member and event.type not in CALL_DECLINE_TYPES:
+        rejected = is_call_room_leave(event, state_events)
+        if not is_member and not rejected and event.type not in CALL_DECLINE_TYPES:
             return
         try:
             report = call_report(event, state_events) if is_member else decline_report(event)
@@ -410,6 +474,39 @@ def decline_report(event: Any) -> dict[str, Any]:
         "decline": True,
         "ts": event.origin_server_ts,
     }
+
+
+def call_room_config(room_config: Any) -> Optional[dict[str, Any]]:
+    """The parts of a createRoom request that makes a call room (Chat API 0.8.0), else None."""
+    if not isinstance(room_config, Mapping):
+        return None
+    creation = room_config.get("creation_content")
+    if not isinstance(creation, Mapping) or creation.get("type") != CALL_ROOM_TYPE:
+        return None
+    return {k: _plain(room_config[k]) for k in CALL_ROOM_FIELDS if k in room_config}
+
+
+def _plain(value: Any) -> Any:
+    """JSON-ready copy of request content (mappings and sequences as dicts and lists)."""
+    if isinstance(value, Mapping):
+        return {k: _plain(v) for k, v in value.items()}
+    if _is_list(value):
+        return [_plain(v) for v in value]
+    return value
+
+
+def is_call_room_leave(event: Any, state_events: Any) -> bool:
+    """Someone leaving a call room themselves (Chat API 0.8.0): for a rung person, rejecting its
+    invite is the decline of the ring. Reported like a decline; the services ignore a leave that
+    isn't one."""
+    if getattr(event, "type", None) != "m.room.member":
+        return False
+    if getattr(event, "state_key", None) != event.sender:
+        return False
+    if _content(event).get("membership") != "leave":
+        return False
+    create = (state_events or {}).get(("m.room.create", "")) if state_events else None
+    return create is not None and _content(create).get("type") == CALL_ROOM_TYPE
 
 
 def new_1on1_peer(creator: str, room_config: Any) -> Optional[str]:

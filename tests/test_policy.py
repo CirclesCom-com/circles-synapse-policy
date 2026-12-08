@@ -565,3 +565,103 @@ class OneOnOnePerPairTest(unittest.TestCase):
     def test_fails_open(self):
         policy, _ = self.policy(error=RuntimeError("db"))
         self.assertEqual(self.create(policy, A, {"preset": "trusted_private_chat", "invite": [B]}), NOT_SPAM)
+
+
+CREATE_URL = "http://api:3000/internal/chat/v1/room-create-check"
+JOIN_URL = "http://api:3000/internal/chat/v1/join-check"
+CALL_URL_080 = "http://api:3000/internal/chat/v1/call-member"
+CALL_ROOM_BODY = {
+    "creation_content": {"type": "com.circlescom.call_room"},
+    "preset": "private_chat",
+    "visibility": "private",
+    "invite": [B, C],
+    "initial_state": [
+        {"type": "m.room.encryption", "state_key": "", "content": {"algorithm": "m.megolm.v1.aes-sha2"}}
+    ],
+}
+
+
+def call_room_state(members=(A,)):
+    state = {
+        ("m.room.create", ""): StateEvent(
+            "m.room.create", "", A, {"room_version": "12", "type": "com.circlescom.call_room"}
+        )
+    }
+    for m in members:
+        state[("m.room.member", m)] = StateEvent("m.room.member", m, m, {"membership": "join"})
+    return state
+
+
+class CallRoomTest(unittest.TestCase):
+    def make(self, **http):
+        raw = {
+            **RAW,
+            "room_create_check_url": CREATE_URL,
+            "join_check_url": JOIN_URL,
+            "call_member_url": CALL_URL_080,
+        }
+        api = FakeApi(FakeHttp(**http))
+        return CirclesPolicy(CirclesPolicy.parse_config(raw), api), api
+
+    def test_registers_the_join_callback_with_its_url(self):
+        _, api = self.make(answer={"allow": True})
+        self.assertIn("user_may_join_room", api.callbacks)
+        _, plain = PolicyTest().make(answer={"allow": True})
+        self.assertNotIn("user_may_join_room", plain.callbacks)
+
+    def test_asks_about_a_call_room_without_the_invite_list(self):
+        policy, api = self.make(answer={"allow": True})
+        self.assertEqual(asyncio.run(policy.user_may_create_room(A, Frozen(CALL_ROOM_BODY))), NOT_SPAM)
+        (uri, body, _), = api.http_client.calls
+        self.assertEqual(uri, CREATE_URL)
+        self.assertEqual(body["creator"], A)
+        self.assertNotIn("invite", body["config"])
+        self.assertEqual(body["config"]["creation_content"], {"type": "com.circlescom.call_room"})
+        self.assertIsInstance(body["config"]["initial_state"], list)
+
+    def test_refuses_a_call_room_the_services_refuse_or_can_t_answer_for(self):
+        policy, _ = self.make(answer={"allow": False})
+        self.assertEqual(
+            asyncio.run(policy.user_may_create_room(A, CALL_ROOM_BODY)),
+            (FORBIDDEN, {"circles_code": "call_room_refused"}),
+        )
+        policy, _ = self.make(error=RuntimeError("down"))
+        self.assertEqual(asyncio.run(policy.user_may_create_room(A, CALL_ROOM_BODY)), FORBIDDEN)
+
+    def test_other_rooms_are_not_asked_about(self):
+        policy, api = self.make(answer={"allow": False})
+        self.assertEqual(
+            asyncio.run(policy.user_may_create_room(A, {"preset": "private_chat", "invite": [B, C]})),
+            NOT_SPAM,
+        )
+        self.assertEqual(api.http_client.calls, [])
+
+    def test_a_join_after_the_ring_is_refused_and_a_failed_check_lets_it_through(self):
+        policy, api = self.make(answer={"allow": False})
+        self.assertEqual(
+            asyncio.run(policy.user_may_join_room(B, "!call", True)),
+            (FORBIDDEN, {"circles_code": "call_ring_over"}),
+        )
+        self.assertEqual(api.http_client.calls[0][1], {"userId": B, "roomId": "!call"})
+        policy, _ = self.make(answer={"allow": True})
+        self.assertEqual(asyncio.run(policy.user_may_join_room(B, "!call", True)), NOT_SPAM)
+        policy, _ = self.make(error=RuntimeError("down"))
+        self.assertEqual(asyncio.run(policy.user_may_join_room(B, "!call", True)), NOT_SPAM)
+
+    def test_leaving_a_call_room_oneself_is_reported_like_a_decline(self):
+        policy, api = self.make(answer={})
+        leave = StateEvent("m.room.member", B, B, {"membership": "leave"}, room_id="!call", ts=1700000003000)
+        asyncio.run(policy.on_new_event(leave, call_room_state()))
+        self.assertEqual(
+            [c[1] for c in api.http_client.calls],
+            [{"roomId": "!call", "userId": B, "decline": True, "ts": 1700000003000}],
+        )
+
+    def test_other_leaves_are_not_reported(self):
+        policy, api = self.make(answer={})
+        # A leave in a Team, and a kick (revoking an invite) in a call room.
+        asyncio.run(policy.on_new_event(StateEvent("m.room.member", B, B, {"membership": "leave"}), room()))
+        asyncio.run(
+            policy.on_new_event(StateEvent("m.room.member", B, A, {"membership": "leave"}), call_room_state())
+        )
+        self.assertEqual(api.http_client.calls, [])
