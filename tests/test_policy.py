@@ -4,6 +4,7 @@ from collections.abc import Mapping
 
 from circles_synapse_policy import (
     DISBANDED,
+    SynapseError,
     FORBIDDEN,
     NOT_SPAM,
     SENDER_TTL,
@@ -55,6 +56,9 @@ class FakeApi:
 
     def register_third_party_rules_callbacks(self, **callbacks):
         self.callbacks.update(callbacks)
+
+    def is_mine(self, user_id):
+        return user_id.endswith(":circlescom.com")
 
     def looping_background_call(self, f, msec, *args, desc=None, run_on_all_instances=False):
         self.looping = (f, msec, desc, run_on_all_instances)
@@ -704,12 +708,22 @@ class ClosedTeamTest(unittest.TestCase):
 
     def test_registers_its_callbacks_and_the_minutely_fetch(self):
         policy, api, _ = self.make()
-        self.assertEqual(api.callbacks["check_event_for_spam"], policy.check_event_for_spam)
+        self.assertNotIn("check_event_for_spam", api.callbacks)  # no sender_check_url
         self.assertEqual(api.callbacks["user_may_join_room"], policy.user_may_join_room)
         f, msec, _, everywhere = api.looping
         self.assertEqual((f, msec, everywhere), (policy._refresh_closed, 60000, True))
         _, plain = PolicyTest().make(answer={"allow": True})
         self.assertFalse(hasattr(plain, "looping"))
+
+    def refused(self, policy, event, state):
+        """The code check_event_allowed refuses a local event with (Synapse passes the
+        SynapseError on to the client), or None if it lets the event through."""
+        try:
+            self.assertEqual(asyncio.run(policy.check_event_allowed(event, state)), (True, None))
+            return None
+        except SynapseError as e:
+            self.assertEqual((e.code, e.errcode), (403, FORBIDDEN))
+            return e.additional_fields.get("circles_code")
 
     def test_fetches_with_the_policy_token(self):
         policy, api, _ = self.make()
@@ -721,8 +735,7 @@ class ClosedTeamTest(unittest.TestCase):
     def test_a_closed_team_refuses_everything_but_a_member_s_own_leave(self):
         policy, _, _ = self.make()
         state = team()
-        self.assertEqual(asyncio.run(policy.check_event_allowed(member(B, B, "leave"), state)), (True, None))
-        self.assertEqual(asyncio.run(policy.check_event_for_spam(member(B, B, "leave"))), NOT_SPAM)
+        self.assertIsNone(self.refused(policy, member(B, B, "leave"), state))
         for event in (
             Message(B),
             Message(ADMIN, type="m.reaction"),
@@ -733,11 +746,12 @@ class ClosedTeamTest(unittest.TestCase):
             disband(ADMIN),
         ):
             with self.subTest(event=event.type):
-                self.assertEqual(asyncio.run(policy.check_event_allowed(event, state)), (False, None))
-                self.assertEqual(
-                    asyncio.run(policy.check_event_for_spam(event)),
-                    (FORBIDDEN, {"circles_code": "team_closed"}),
-                )
+                self.assertEqual(self.refused(policy, event, state), "team_closed")
+
+    def test_an_event_from_another_server_is_refused_without_the_code(self):
+        policy, _, _ = self.make()
+        remote = Message("@x:elsewhere.example")
+        self.assertEqual(asyncio.run(policy.check_event_allowed(remote, team())), (False, None))
 
     def test_invites_and_joins_are_refused_with_the_code(self):
         policy, api, _ = self.make(answer={"allow": True})
@@ -752,18 +766,17 @@ class ClosedTeamTest(unittest.TestCase):
     def test_other_rooms_are_unaffected(self):
         policy, _, _ = self.make()
         event = StateEvent("m.room.message", "", B, {"body": "hi"}, room_id="!other")
-        self.assertEqual(asyncio.run(policy.check_event_allowed(event, team())), (True, None))
-        self.assertEqual(asyncio.run(policy.check_event_for_spam(event)), NOT_SPAM)
+        self.assertIsNone(self.refused(policy, event, team()))
 
     def test_the_list_is_kept_for_a_minute_and_a_reopened_team_opens(self):
         policy, api, clock = self.make()
-        self.assertEqual(asyncio.run(policy.check_event_allowed(Message(B), team())), (False, None))
+        self.assertEqual(self.refused(policy, Message(B), team()), "team_closed")
         clock.now += 100  # within two minutes: no new fetch from an event
-        self.assertEqual(asyncio.run(policy.check_event_allowed(Message(B), team())), (False, None))
+        self.assertEqual(self.refused(policy, Message(B), team()), "team_closed")
         self.assertEqual(len(api.http_client.calls), 1)
         api.http_client.closed = {"roomIds": []}  # a payment reopened the organisation
         asyncio.run(policy._refresh_closed())  # the minutely fetch
-        self.assertEqual(asyncio.run(policy.check_event_allowed(Message(B), team())), (True, None))
+        self.assertEqual(self.refused(policy, Message(B), team()), None)
 
     def test_a_failed_or_malformed_fetch_keeps_the_last_list(self):
         policy, api, clock = self.make()
@@ -771,19 +784,18 @@ class ClosedTeamTest(unittest.TestCase):
         for bad in ({"roomIds": "!room"}, {"roomIds": [1]}, ["!room"], None):
             api.http_client.closed = bad
             asyncio.run(policy._refresh_closed())
-            self.assertEqual(asyncio.run(policy.check_event_allowed(Message(B), team())), (False, None))
+            self.assertEqual(self.refused(policy, Message(B), team()), "team_closed")
         api.http_client.closed_error = RuntimeError("down")
         clock.now += 1000
-        self.assertEqual(asyncio.run(policy.check_event_allowed(Message(B), team())), (False, None))
+        self.assertEqual(self.refused(policy, Message(B), team()), "team_closed")
 
     def test_before_the_first_answer_nothing_is_closed(self):
         policy, _, _ = self.make(closed_error=RuntimeError("down"))
-        self.assertEqual(asyncio.run(policy.check_event_allowed(Message(B), team())), (True, None))
-        self.assertEqual(asyncio.run(policy.check_event_for_spam(Message(B))), NOT_SPAM)
+        self.assertIsNone(self.refused(policy, Message(B), team()))
 
     def test_without_the_url_nothing_is_fetched(self):
         policy, api = PolicyTest().make(answer={"allow": True})
-        self.assertEqual(asyncio.run(policy.check_event_allowed(Message(B), team())), (True, None))
+        self.assertEqual(self.refused(policy, Message(B), team()), None)
         self.assertEqual(asyncio.run(policy.user_may_invite(A, C, "!room")), NOT_SPAM)
         self.assertEqual([c[0] for c in api.http_client.calls], [RAW["check_url"]])
 

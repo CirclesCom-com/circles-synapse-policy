@@ -74,9 +74,10 @@ room body that carries one is refused.
 Closed Teams (Chat API 0.9.0): a Team whose organisation's contract ended is closed for everyone,
 as a disbanded Team is. The module fetches the closed Teams' room IDs from the services
 (``closed_teams_url``) every minute and refuses every new event in those rooms except a member's
-own leave. Messages, state changes, invites and joins sent by a local user are refused with
-``M_FORBIDDEN`` and ``"circles_code": "team_closed"``, so the app shows its notice;
-``check_event_allowed`` refuses the rest (from other servers, or sent another way). If the list
+own leave. Every event of a local user, invites and joins included, is refused with
+``M_FORBIDDEN`` and ``"circles_code": "team_closed"``, so the app shows its notice (Synapse runs
+``check_event_allowed`` before the spam checks and passes a ``SynapseError`` raised there on to the
+client); an event from another server is refused without it. If the list
 can't be fetched, the last one is kept (none before the first answer); a payment that reopens the
 organisation reopens its Teams with the next fetch.
 """
@@ -92,7 +93,7 @@ from typing import Any, Callable, Literal, Optional, Union
 
 logger = logging.getLogger(__name__)
 
-__version__ = "0.8.0"
+__version__ = "0.8.1"
 
 #: Event types that count as sending a message.
 MESSAGE_TYPES = frozenset(
@@ -136,11 +137,17 @@ IN_ROOM = ("join", "invite")
 NOT_SPAM: Literal["NOT_SPAM"] = "NOT_SPAM"
 
 try:  # Synapse is there at run time; the tests run without it.
-    from synapse.api.errors import Codes
+    from synapse.api.errors import Codes, SynapseError
 
     FORBIDDEN: Any = Codes.FORBIDDEN
 except ImportError:  # pragma: no cover - only without Synapse
     FORBIDDEN = "M_FORBIDDEN"
+
+    class SynapseError(Exception):  # type: ignore[no-redef]
+        def __init__(self, code: int, msg: str, errcode: str = "", additional_fields: Any = None):
+            super().__init__(msg)
+            self.code, self.msg, self.errcode = code, msg, errcode
+            self.additional_fields = additional_fields or {}
 
 #: The refusal in a Team closed because its organisation's contract ended (Chat API 0.9.0).
 TEAM_CLOSED: Any = (FORBIDDEN, {"circles_code": "team_closed"})
@@ -176,7 +183,7 @@ class CirclesPolicy:
             "user_may_invite": self.user_may_invite,
             "user_may_create_room": self.user_may_create_room,
         }
-        if config.sender_check_url or config.closed_teams_url:
+        if config.sender_check_url:
             callbacks["check_event_for_spam"] = self.check_event_for_spam
         if config.join_check_url or config.closed_teams_url:
             callbacks["user_may_join_room"] = self.user_may_join_room
@@ -305,10 +312,6 @@ class CirclesPolicy:
         return None
 
     async def check_event_for_spam(self, event: Any) -> Union[Literal["NOT_SPAM"], Any]:
-        if getattr(event, "room_id", None) in await self._closed_rooms() and not is_own_leave(event):
-            return TEAM_CLOSED
-        if not self._config.sender_check_url:
-            return NOT_SPAM
         if event.type not in MESSAGE_TYPES or getattr(event, "is_state", lambda: False)():
             return NOT_SPAM
         if await self._sender_allowed(event.sender):
@@ -341,6 +344,10 @@ class CirclesPolicy:
         """Closes a disbanded Team (Chat API 0.6.0) and a closed one (0.9.0); see the module's
         docstring."""
         if getattr(event, "room_id", None) in await self._closed_rooms() and not is_own_leave(event):
+            if self._api.is_mine(event.sender):
+                raise SynapseError(
+                    403, "This Team is closed", FORBIDDEN, additional_fields=TEAM_CLOSED[1]
+                )
             return (False, None)
         try:
             return (disband_allows(event, state_events), None)

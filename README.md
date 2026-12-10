@@ -37,9 +37,9 @@ reported like a decline. The services also see a request's `power_level_content_
 Closed Teams (Circles Chat API 0.9.0): a Team whose organisation's contract ended is closed for
 everyone, as a disbanded Team is. With `closed_teams_url` set, the module fetches the closed
 Teams' room IDs every minute and refuses every new event in them except a member's own leave.
-Messages, state changes, invites and joins of local users are refused with `M_FORBIDDEN` and
-`"circles_code": "team_closed"`, so the app shows its notice; `check_event_allowed` refuses the
-rest. If the list can't be fetched, the last one is kept (none before the first answer); a
+Every event of a local user, invites and joins included, is refused with `M_FORBIDDEN` and
+`"circles_code": "team_closed"`, so the app shows its notice; an event from another server is
+refused without it. If the list can't be fetched, the last one is kept (none before the first answer); a
 payment that reopens the organisation reopens its Teams with the next fetch.
 
 Disbanded Teams (Circles Chat API 0.6.0): a Team admin's app disbands a Team with one state event
