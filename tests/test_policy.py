@@ -16,6 +16,12 @@ class FakeHttp:
     def __init__(self, answer=None, error=None):
         self.answer, self.error, self.calls = answer, error, []
 
+    async def get_json(self, uri, args=None, headers=None):
+        self.calls.append((uri, None, headers))
+        if self.error:
+            raise self.error
+        return self.answer
+
     async def post_json_get_json(self, uri, body, headers=None):
         self.calls.append((uri, body, headers))
         if self.error:
@@ -49,6 +55,9 @@ class FakeApi:
 
     def register_third_party_rules_callbacks(self, **callbacks):
         self.callbacks.update(callbacks)
+
+    def looping_background_call(self, f, msec, *args, desc=None, run_on_all_instances=False):
+        self.looping = (f, msec, desc, run_on_all_instances)
 
     async def sleep(self, seconds):
         self.slept = getattr(self, "slept", []) + [seconds]
@@ -665,3 +674,131 @@ class CallRoomTest(unittest.TestCase):
             policy.on_new_event(StateEvent("m.room.member", B, A, {"membership": "leave"}), call_room_state())
         )
         self.assertEqual(api.http_client.calls, [])
+
+
+CLOSED_URL = "http://api:3000/internal/chat/v1/closed-teams"
+
+
+class ClosedHttp(FakeHttp):
+    """Answers the closed Teams fetch with ``closed`` (or raises ``closed_error``), and every
+    other request with ``answer``."""
+
+    def __init__(self, closed, closed_error=None, **kw):
+        super().__init__(**kw)
+        self.closed, self.closed_error = closed, closed_error
+
+    async def get_json(self, uri, args=None, headers=None):
+        self.calls.append((uri, None, headers))
+        if self.closed_error:
+            raise self.closed_error
+        return self.closed
+
+
+class ClosedTeamTest(unittest.TestCase):
+    def make(self, closed=None, closed_error=None, answer=None, **raw):
+        clock = Clock()
+        http = ClosedHttp({"roomIds": ["!room"]} if closed is None else closed, closed_error, answer=answer)
+        api = FakeApi(http)
+        config = CirclesPolicy.parse_config({**RAW, "closed_teams_url": CLOSED_URL, **raw})
+        return CirclesPolicy(config, api, clock=clock), api, clock
+
+    def test_registers_its_callbacks_and_the_minutely_fetch(self):
+        policy, api, _ = self.make()
+        self.assertEqual(api.callbacks["check_event_for_spam"], policy.check_event_for_spam)
+        self.assertEqual(api.callbacks["user_may_join_room"], policy.user_may_join_room)
+        f, msec, _, everywhere = api.looping
+        self.assertEqual((f, msec, everywhere), (policy._refresh_closed, 60000, True))
+        _, plain = PolicyTest().make(answer={"allow": True})
+        self.assertFalse(hasattr(plain, "looping"))
+
+    def test_fetches_with_the_policy_token(self):
+        policy, api, _ = self.make()
+        asyncio.run(policy._refresh_closed())
+        (uri, _, headers), = api.http_client.calls
+        self.assertEqual(uri, CLOSED_URL)
+        self.assertEqual(headers, {"Authorization": [f"Bearer {RAW['token']}"]})
+
+    def test_a_closed_team_refuses_everything_but_a_member_s_own_leave(self):
+        policy, _, _ = self.make()
+        state = team()
+        self.assertEqual(asyncio.run(policy.check_event_allowed(member(B, B, "leave"), state)), (True, None))
+        self.assertEqual(asyncio.run(policy.check_event_for_spam(member(B, B, "leave"))), NOT_SPAM)
+        for event in (
+            Message(B),
+            Message(ADMIN, type="m.reaction"),
+            call_event(B, "D1"),
+            member(ADMIN, B, "leave"),
+            member(C, C, "join"),
+            StateEvent("m.room.name", "", ADMIN, {"name": "New"}),
+            disband(ADMIN),
+        ):
+            with self.subTest(event=event.type):
+                self.assertEqual(asyncio.run(policy.check_event_allowed(event, state)), (False, None))
+                self.assertEqual(
+                    asyncio.run(policy.check_event_for_spam(event)),
+                    (FORBIDDEN, {"circles_code": "team_closed"}),
+                )
+
+    def test_invites_and_joins_are_refused_with_the_code(self):
+        policy, api, _ = self.make(answer={"allow": True})
+        closed = (FORBIDDEN, {"circles_code": "team_closed"})
+        self.assertEqual(asyncio.run(policy.user_may_invite(A, C, "!room")), closed)
+        self.assertEqual(asyncio.run(policy.user_may_join_room(C, "!room", True)), closed)
+        self.assertEqual(asyncio.run(policy.user_may_invite(A, C, "!other")), NOT_SPAM)
+        self.assertEqual(asyncio.run(policy.user_may_join_room(C, "!other", True)), NOT_SPAM)
+        # Only the one fetch: no join check is configured, and the invite check is the only post.
+        self.assertEqual([c[0] for c in api.http_client.calls], [CLOSED_URL, RAW["check_url"]])
+
+    def test_other_rooms_are_unaffected(self):
+        policy, _, _ = self.make()
+        event = StateEvent("m.room.message", "", B, {"body": "hi"}, room_id="!other")
+        self.assertEqual(asyncio.run(policy.check_event_allowed(event, team())), (True, None))
+        self.assertEqual(asyncio.run(policy.check_event_for_spam(event)), NOT_SPAM)
+
+    def test_the_list_is_kept_for_a_minute_and_a_reopened_team_opens(self):
+        policy, api, clock = self.make()
+        self.assertEqual(asyncio.run(policy.check_event_allowed(Message(B), team())), (False, None))
+        clock.now += 100  # within two minutes: no new fetch from an event
+        self.assertEqual(asyncio.run(policy.check_event_allowed(Message(B), team())), (False, None))
+        self.assertEqual(len(api.http_client.calls), 1)
+        api.http_client.closed = {"roomIds": []}  # a payment reopened the organisation
+        asyncio.run(policy._refresh_closed())  # the minutely fetch
+        self.assertEqual(asyncio.run(policy.check_event_allowed(Message(B), team())), (True, None))
+
+    def test_a_failed_or_malformed_fetch_keeps_the_last_list(self):
+        policy, api, clock = self.make()
+        asyncio.run(policy._refresh_closed())
+        for bad in ({"roomIds": "!room"}, {"roomIds": [1]}, ["!room"], None):
+            api.http_client.closed = bad
+            asyncio.run(policy._refresh_closed())
+            self.assertEqual(asyncio.run(policy.check_event_allowed(Message(B), team())), (False, None))
+        api.http_client.closed_error = RuntimeError("down")
+        clock.now += 1000
+        self.assertEqual(asyncio.run(policy.check_event_allowed(Message(B), team())), (False, None))
+
+    def test_before_the_first_answer_nothing_is_closed(self):
+        policy, _, _ = self.make(closed_error=RuntimeError("down"))
+        self.assertEqual(asyncio.run(policy.check_event_allowed(Message(B), team())), (True, None))
+        self.assertEqual(asyncio.run(policy.check_event_for_spam(Message(B))), NOT_SPAM)
+
+    def test_without_the_url_nothing_is_fetched(self):
+        policy, api = PolicyTest().make(answer={"allow": True})
+        self.assertEqual(asyncio.run(policy.check_event_allowed(Message(B), team())), (True, None))
+        self.assertEqual(asyncio.run(policy.user_may_invite(A, C, "!room")), NOT_SPAM)
+        self.assertEqual([c[0] for c in api.http_client.calls], [RAW["check_url"]])
+
+    def test_the_url_must_be_http(self):
+        with self.assertRaises(ValueError):
+            CirclesPolicy.parse_config({**RAW, "closed_teams_url": "ftp://x"})
+
+
+class CallRoomOverrideTest(unittest.TestCase):
+    def test_the_power_level_override_is_passed_on(self):
+        policy, api = CallRoomTest().make(answer={"allow": False})
+        body = {**CALL_ROOM_BODY, "power_level_content_override": {"events": {"m.room.name": 0}}}
+        self.assertEqual(
+            asyncio.run(policy.user_may_create_room(A, Frozen(body))),
+            (FORBIDDEN, {"circles_code": "call_room_refused"}),
+        )
+        (_, sent, _), = api.http_client.calls
+        self.assertEqual(sent["config"]["power_level_content_override"], {"events": {"m.room.name": 0}})

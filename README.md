@@ -31,7 +31,16 @@ Call rooms (Circles Chat API 0.8.0): with `room_create_check_url` set, a createR
 call room (`m.room.create` `type` `com.circlescom.call_room`) is passed to the services (without
 its invite list) and refused unless they allow it; with `join_check_url` set, every join is checked,
 so a person rung into a call room can't join after the ring. Leaving a call room oneself is
-reported like a decline.
+reported like a decline. The services also see a request's `power_level_content_override`
+(Chat API 0.10.1), so a call room body that carries one is refused.
+
+Closed Teams (Circles Chat API 0.9.0): a Team whose organisation's contract ended is closed for
+everyone, as a disbanded Team is. With `closed_teams_url` set, the module fetches the closed
+Teams' room IDs every minute and refuses every new event in them except a member's own leave.
+Messages, state changes, invites and joins of local users are refused with `M_FORBIDDEN` and
+`"circles_code": "team_closed"`, so the app shows its notice; `check_event_allowed` refuses the
+rest. If the list can't be fetched, the last one is kept (none before the first answer); a
+payment that reopens the organisation reopens its Teams with the next fetch.
 
 Disbanded Teams (Circles Chat API 0.6.0): a Team admin's app disbands a Team with one state event
 `com.circlescom.team.disbanded` (state key `""`, content `{"by": <Matrix ID>, "ts": <ms>}`)
@@ -64,6 +73,7 @@ modules:
       call_member_url: http://api:3000/internal/chat/v1/call-member  # optional
       room_create_check_url: http://api:3000/internal/chat/v1/room-create-check  # optional
       join_check_url: http://api:3000/internal/chat/v1/join-check  # optional
+      closed_teams_url: http://api:3000/internal/chat/v1/closed-teams  # optional
       token: <shared secret, at least 32 characters>
 ```
 
