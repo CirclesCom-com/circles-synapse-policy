@@ -68,6 +68,17 @@ then stays in its call). ``user_may_join_room`` asks them (``join_check_url``) a
 that a person rung into a call room can't join once the ring is over; if they can't be asked, the
 join goes through (Synapse's own rules still need an invite). Leaving a call room oneself is
 reported like a decline (room, user, time), so a rejected ring counts as declined, not missed.
+The services also see a request's ``power_level_content_override`` (Chat API 0.10.1), so a call
+room body that carries one is refused.
+
+Closed Teams (Chat API 0.9.0): a Team whose organisation's contract ended is closed for everyone,
+as a disbanded Team is. The module fetches the closed Teams' room IDs from the services
+(``closed_teams_url``) every minute and refuses every new event in those rooms except a member's
+own leave. Messages, state changes, invites and joins sent by a local user are refused with
+``M_FORBIDDEN`` and ``"circles_code": "team_closed"``, so the app shows its notice;
+``check_event_allowed`` refuses the rest (from other servers, or sent another way). If the list
+can't be fetched, the last one is kept (none before the first answer); a payment that reopens the
+organisation reopens its Teams with the next fetch.
 """
 
 from __future__ import annotations
@@ -81,7 +92,7 @@ from typing import Any, Callable, Literal, Optional, Union
 
 logger = logging.getLogger(__name__)
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 #: Event types that count as sending a message.
 MESSAGE_TYPES = frozenset(
@@ -110,7 +121,12 @@ CALL_ROOM_TYPE = "com.circlescom.call_room"
 #: What of a call room's createRoom request is passed to the services (no invite list).
 CALL_ROOM_FIELDS = (
     "creation_content", "preset", "visibility", "name", "topic", "room_alias_name", "initial_state",
+    "power_level_content_override",
 )
+#: How often the closed Teams are fetched, in seconds.
+CLOSED_TEAMS_EVERY = 60.0
+#: After how long without a fresh list an event check fetches it itself, in seconds.
+CLOSED_TEAMS_STALE = 2 * CLOSED_TEAMS_EVERY
 
 #: The createRoom preset of a 1on1 (room version 12).
 TRUSTED_PRESET = "trusted_private_chat"
@@ -125,6 +141,9 @@ try:  # Synapse is there at run time; the tests run without it.
     FORBIDDEN: Any = Codes.FORBIDDEN
 except ImportError:  # pragma: no cover - only without Synapse
     FORBIDDEN = "M_FORBIDDEN"
+
+#: The refusal in a Team closed because its organisation's contract ended (Chat API 0.9.0).
+TEAM_CLOSED: Any = (FORBIDDEN, {"circles_code": "team_closed"})
 
 
 @dataclass(frozen=True)
@@ -141,6 +160,8 @@ class Config:
     room_create_check_url: Optional[str] = None
     #: e.g. http://api:3000/internal/chat/v1/join-check; without it, joins aren't checked
     join_check_url: Optional[str] = None
+    #: e.g. http://api:3000/internal/chat/v1/closed-teams; without it, closed Teams stay open
+    closed_teams_url: Optional[str] = None
 
 
 class CirclesPolicy:
@@ -149,19 +170,28 @@ class CirclesPolicy:
         self._api = api
         self._clock = clock
         self._senders: dict[str, tuple[float, bool]] = {}
+        self._closed: frozenset[str] = frozenset()
+        self._closed_at: Optional[float] = None
         callbacks: dict[str, Any] = {
             "user_may_invite": self.user_may_invite,
             "user_may_create_room": self.user_may_create_room,
         }
-        if config.sender_check_url:
+        if config.sender_check_url or config.closed_teams_url:
             callbacks["check_event_for_spam"] = self.check_event_for_spam
-        if config.join_check_url:
+        if config.join_check_url or config.closed_teams_url:
             callbacks["user_may_join_room"] = self.user_may_join_room
         api.register_spam_checker_callbacks(**callbacks)
         rules: dict[str, Any] = {"check_event_allowed": self.check_event_allowed}
         if config.call_member_url:
             rules["on_new_event"] = self.on_new_event
         api.register_third_party_rules_callbacks(**rules)
+        if config.closed_teams_url:
+            api.looping_background_call(
+                self._refresh_closed,
+                CLOSED_TEAMS_EVERY * 1000,
+                desc="circles_closed_teams",
+                run_on_all_instances=True,
+            )
 
     @staticmethod
     def parse_config(raw: dict[str, Any]) -> Config:
@@ -172,7 +202,10 @@ class CirclesPolicy:
         if not isinstance(token, str) or len(token) < 32:
             raise ValueError("circles_synapse_policy: token must be at least 32 characters")
         optional: dict[str, Optional[str]] = {}
-        for key in ("sender_check_url", "call_member_url", "room_create_check_url", "join_check_url"):
+        for key in (
+            "sender_check_url", "call_member_url", "room_create_check_url", "join_check_url",
+            "closed_teams_url",
+        ):
             value = raw.get(key)
             if value is not None and (
                 not isinstance(value, str) or not value.startswith(("http://", "https://"))
@@ -184,6 +217,8 @@ class CirclesPolicy:
     async def user_may_invite(
         self, inviter: str, invitee: str, room_id: str
     ) -> Union[Literal["NOT_SPAM"], Any]:
+        if room_id in await self._closed_rooms():
+            return TEAM_CLOSED
         try:
             answer = await self._api.http_client.post_json_get_json(
                 self._config.check_url,
@@ -240,7 +275,11 @@ class CirclesPolicy:
         self, user_id: str, room_id: str, is_invited: bool
     ) -> Union[Literal["NOT_SPAM"], Any]:
         """No join into a call room after the ring (Chat API 0.8.0); fails open, since Synapse's
-        own rules (an invite is needed) still apply."""
+        own rules (an invite is needed) still apply. No join into a closed Team (0.9.0)."""
+        if room_id in await self._closed_rooms():
+            return TEAM_CLOSED
+        if not self._config.join_check_url:
+            return NOT_SPAM
         try:
             answer = await self._api.http_client.post_json_get_json(
                 self._config.join_check_url,
@@ -266,6 +305,10 @@ class CirclesPolicy:
         return None
 
     async def check_event_for_spam(self, event: Any) -> Union[Literal["NOT_SPAM"], Any]:
+        if getattr(event, "room_id", None) in await self._closed_rooms() and not is_own_leave(event):
+            return TEAM_CLOSED
+        if not self._config.sender_check_url:
+            return NOT_SPAM
         if event.type not in MESSAGE_TYPES or getattr(event, "is_state", lambda: False)():
             return NOT_SPAM
         if await self._sender_allowed(event.sender):
@@ -295,12 +338,40 @@ class CirclesPolicy:
     async def check_event_allowed(
         self, event: Any, state_events: Any
     ) -> tuple[bool, Optional[dict[str, Any]]]:
-        """Closes a disbanded Team (Chat API 0.6.0); see the module's docstring."""
+        """Closes a disbanded Team (Chat API 0.6.0) and a closed one (0.9.0); see the module's
+        docstring."""
+        if getattr(event, "room_id", None) in await self._closed_rooms() and not is_own_leave(event):
+            return (False, None)
         try:
             return (disband_allows(event, state_events), None)
         except Exception as e:  # noqa: BLE001 - a malformed room never stops Synapse
             logger.warning("Circles disband check skipped (%s)", type(e).__name__)
             return (True, None)
+
+    async def _closed_rooms(self) -> frozenset[str]:
+        """The closed Teams' room IDs; fetched here only when the minutely fetch hasn't run."""
+        if self._config.closed_teams_url and (
+            self._closed_at is None or self._clock() - self._closed_at > CLOSED_TEAMS_STALE
+        ):
+            await self._refresh_closed()
+        return self._closed
+
+    async def _refresh_closed(self) -> None:
+        """Fetches the closed Teams; on a failure the last list is kept (fail open at the start)."""
+        self._closed_at = self._clock()
+        try:
+            answer = await self._api.http_client.get_json(
+                self._config.closed_teams_url,
+                headers={"Authorization": [f"Bearer {self._config.token}"]},
+            )
+        except Exception as e:  # noqa: BLE001 - see the docstring
+            logger.warning("Circles closed Teams fetch failed (%s); last list kept", type(e).__name__)
+            return
+        ids = answer.get("roomIds") if isinstance(answer, Mapping) else None
+        if not _is_list(ids) or not all(isinstance(r, str) for r in ids):
+            logger.warning("Circles closed Teams answer malformed; last list kept")
+            return
+        self._closed = frozenset(ids)
 
     async def on_new_event(self, event: Any, state_events: Any) -> None:
         """Reports a call membership change (Chat API 0.5.0) or the callee's decline of a ring
@@ -440,16 +511,21 @@ def _power(sender: str, entries: Mapping[Any, Any]) -> float:
     return level if isinstance(level, (int, float)) else 0
 
 
+def is_own_leave(event: Any) -> bool:
+    """A member leaving a room themselves."""
+    return (
+        getattr(event, "type", None) == "m.room.member"
+        and getattr(event, "state_key", None) == getattr(event, "sender", None)
+        and _content(event).get("membership") == "leave"
+    )
+
+
 def disband_allows(event: Any, state_events: Any) -> bool:
     """Whether ``event`` may be stored, as far as disbanding a Team is concerned."""
     entries = dict(state_events.items()) if state_events else {}
     if _disbanded(entries):
         # Closed: only a member's own leave.
-        return (
-            event.type == "m.room.member"
-            and getattr(event, "state_key", None) == event.sender
-            and _content(event).get("membership") == "leave"
-        )
+        return is_own_leave(event)
     if event.type != DISBANDED:
         return True
     content = _content(event)
