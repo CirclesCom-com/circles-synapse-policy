@@ -80,6 +80,19 @@ own leave. Every event of a local user, invites and joins included, is refused w
 client); an event from another server is refused without it. If the list
 can't be fetched, the last one is kept (none before the first answer); a payment that reopens the
 organisation reopens its Teams with the next fetch.
+
+Refusal codes and removals (0.9.0; Circles Chat API 0.11.0, decision 42): the closed-rooms answer
+may carry a code per room (``codes``: ``team_closed`` for a Team whose contract ended,
+``chat_closed`` for a 1on1 or Team closed because of a frozen account), and the sender check a
+``code`` (``tenant_read_only`` or ``account_frozen``); the module passes them on as
+``circles_code``. Unknown or missing codes fall back to ``team_closed`` and ``tenant_read_only``.
+A person removed from an organisation leaves the Teams where they were an ordinary member at once,
+without their session: with ``removals_url`` and ``removal_done_url`` set, the module fetches the
+open removals (``{"removals": [{"userId", "roomId"}]}``) every minute, writes each person's own
+leave through the module API (``update_room_membership``, sender and target the person, so the
+others see the usual "has left" line and Matrix stops the person from reading anything later), and
+confirms it. A removal whose person is no longer in the room is confirmed too; one that fails while
+they still are is tried again a minute later. Only local users are handled.
 """
 
 from __future__ import annotations
@@ -93,7 +106,7 @@ from typing import Any, Callable, Literal, Optional, Union
 
 logger = logging.getLogger(__name__)
 
-__version__ = "0.8.1"
+__version__ = "0.9.0"
 
 #: Event types that count as sending a message.
 MESSAGE_TYPES = frozenset(
@@ -124,6 +137,11 @@ CALL_ROOM_FIELDS = (
     "creation_content", "preset", "visibility", "name", "topic", "room_alias_name", "initial_state",
     "power_level_content_override",
 )
+#: The ``circles_code`` values the services may name for a closed room and a refused sender (0.9.0).
+CLOSED_CODES = frozenset({"team_closed", "chat_closed"})
+SENDER_CODES = frozenset({"tenant_read_only", "account_frozen"})
+#: How often the open removals are fetched, in seconds (0.9.0).
+REMOVALS_EVERY = 60.0
 #: How often the closed Teams are fetched, in seconds.
 CLOSED_TEAMS_EVERY = 60.0
 #: After how long without a fresh list an event check fetches it itself, in seconds.
@@ -169,6 +187,9 @@ class Config:
     join_check_url: Optional[str] = None
     #: e.g. http://api:3000/internal/chat/v1/closed-teams; without it, closed Teams stay open
     closed_teams_url: Optional[str] = None
+    #: e.g. http://api:3000/internal/chat/v1/removals and .../removals/done (0.9.0); both or none
+    removals_url: Optional[str] = None
+    removal_done_url: Optional[str] = None
 
 
 class CirclesPolicy:
@@ -176,8 +197,9 @@ class CirclesPolicy:
         self._config = config
         self._api = api
         self._clock = clock
-        self._senders: dict[str, tuple[float, bool]] = {}
+        self._senders: dict[str, tuple[float, bool, str]] = {}
         self._closed: frozenset[str] = frozenset()
+        self._codes: dict[str, str] = {}
         self._closed_at: Optional[float] = None
         callbacks: dict[str, Any] = {
             "user_may_invite": self.user_may_invite,
@@ -199,6 +221,14 @@ class CirclesPolicy:
                 desc="circles_closed_teams",
                 run_on_all_instances=True,
             )
+        if config.removals_url and config.removal_done_url:
+            # One instance only: a leave needn't be written twice.
+            api.looping_background_call(
+                self._process_removals,
+                REMOVALS_EVERY * 1000,
+                desc="circles_removals",
+                run_on_all_instances=False,
+            )
 
     @staticmethod
     def parse_config(raw: dict[str, Any]) -> Config:
@@ -211,7 +241,7 @@ class CirclesPolicy:
         optional: dict[str, Optional[str]] = {}
         for key in (
             "sender_check_url", "call_member_url", "room_create_check_url", "join_check_url",
-            "closed_teams_url",
+            "closed_teams_url", "removals_url", "removal_done_url",
         ):
             value = raw.get(key)
             if value is not None and (
@@ -219,13 +249,17 @@ class CirclesPolicy:
             ):
                 raise ValueError(f"circles_synapse_policy: {key} must be an http(s) URL")
             optional[key] = value
+        if bool(optional.get("removals_url")) != bool(optional.get("removal_done_url")):
+            raise ValueError(
+                "circles_synapse_policy: removals_url and removal_done_url go together"
+            )
         return Config(check_url=url, token=token, **optional)
 
     async def user_may_invite(
         self, inviter: str, invitee: str, room_id: str
     ) -> Union[Literal["NOT_SPAM"], Any]:
         if room_id in await self._closed_rooms():
-            return TEAM_CLOSED
+            return self._closed_refusal(room_id)
         try:
             answer = await self._api.http_client.post_json_get_json(
                 self._config.check_url,
@@ -284,7 +318,7 @@ class CirclesPolicy:
         """No join into a call room after the ring (Chat API 0.8.0); fails open, since Synapse's
         own rules (an invite is needed) still apply. No join into a closed Team (0.9.0)."""
         if room_id in await self._closed_rooms():
-            return TEAM_CLOSED
+            return self._closed_refusal(room_id)
         if not self._config.join_check_url:
             return NOT_SPAM
         try:
@@ -314,15 +348,20 @@ class CirclesPolicy:
     async def check_event_for_spam(self, event: Any) -> Union[Literal["NOT_SPAM"], Any]:
         if event.type not in MESSAGE_TYPES or getattr(event, "is_state", lambda: False)():
             return NOT_SPAM
-        if await self._sender_allowed(event.sender):
+        allowed, code = await self._sender(event.sender)
+        if allowed:
             return NOT_SPAM
-        return (FORBIDDEN, {"circles_code": "tenant_read_only"})
+        return (FORBIDDEN, {"circles_code": code})
 
     async def _sender_allowed(self, sender: str) -> bool:
+        return (await self._sender(sender))[0]
+
+    async def _sender(self, sender: str) -> tuple[bool, str]:
+        """Whether the sender may send, and the refusal's code (0.9.0: the services' own)."""
         now = self._clock()
         cached = self._senders.get(sender)
         if cached and cached[0] > now:
-            return cached[1]
+            return cached[1], cached[2]
         try:
             answer = await self._api.http_client.post_json_get_json(
                 self._config.sender_check_url,
@@ -331,22 +370,26 @@ class CirclesPolicy:
             )
         except Exception as e:  # noqa: BLE001 - fail open, see the module's docstring
             logger.warning("Circles sender check failed (%s); message let through", type(e).__name__)
-            return True
+            return True, "tenant_read_only"
         allowed = not (isinstance(answer, dict) and answer.get("allow") is False)
+        given = answer.get("code") if isinstance(answer, dict) else None
+        code = given if given in SENDER_CODES else "tenant_read_only"
         if len(self._senders) > 10000:
             self._senders = {k: v for k, v in self._senders.items() if v[0] > now}
-        self._senders[sender] = (now + SENDER_TTL, allowed)
-        return allowed
+        self._senders[sender] = (now + SENDER_TTL, allowed, code)
+        return allowed, code
 
     async def check_event_allowed(
         self, event: Any, state_events: Any
     ) -> tuple[bool, Optional[dict[str, Any]]]:
         """Closes a disbanded Team (Chat API 0.6.0) and a closed one (0.9.0); see the module's
         docstring."""
-        if getattr(event, "room_id", None) in await self._closed_rooms() and not is_own_leave(event):
+        room_id = getattr(event, "room_id", None)
+        if room_id in await self._closed_rooms() and not is_own_leave(event):
             if self._api.is_mine(event.sender):
+                refusal = self._closed_refusal(room_id)
                 raise SynapseError(
-                    403, "This Team is closed", FORBIDDEN, additional_fields=TEAM_CLOSED[1]
+                    403, "This chat is closed", FORBIDDEN, additional_fields=refusal[1]
                 )
             return (False, None)
         try:
@@ -354,6 +397,10 @@ class CirclesPolicy:
         except Exception as e:  # noqa: BLE001 - a malformed room never stops Synapse
             logger.warning("Circles disband check skipped (%s)", type(e).__name__)
             return (True, None)
+
+    def _closed_refusal(self, room_id: Any) -> Any:
+        """``M_FORBIDDEN`` with the room's code (0.9.0), ``team_closed`` if the services named none."""
+        return (FORBIDDEN, {"circles_code": self._codes.get(room_id, "team_closed")})
 
     async def _closed_rooms(self) -> frozenset[str]:
         """The closed Teams' room IDs; fetched here only when the minutely fetch hasn't run."""
@@ -379,6 +426,67 @@ class CirclesPolicy:
             logger.warning("Circles closed Teams answer malformed; last list kept")
             return
         self._closed = frozenset(ids)
+        codes = answer.get("codes") if isinstance(answer, Mapping) else None
+        self._codes = (
+            {r: c for r, c in codes.items() if isinstance(r, str) and c in CLOSED_CODES}
+            if isinstance(codes, Mapping)
+            else {}
+        )
+
+    async def _process_removals(self) -> None:
+        """Writes the open removals' leaves (0.9.0); see the module's docstring."""
+        headers = {"Authorization": [f"Bearer {self._config.token}"]}
+        try:
+            answer = await self._api.http_client.get_json(self._config.removals_url, headers=headers)
+        except Exception as e:  # noqa: BLE001 - tried again a minute later
+            logger.warning("Circles removals fetch failed (%s)", type(e).__name__)
+            return
+        entries = answer.get("removals") if isinstance(answer, Mapping) else None
+        if not _is_list(entries):
+            logger.warning("Circles removals answer malformed")
+            return
+        done = failed = 0
+        for entry in entries:
+            user = entry.get("userId") if isinstance(entry, Mapping) else None
+            room = entry.get("roomId") if isinstance(entry, Mapping) else None
+            if not (isinstance(user, str) and isinstance(room, str) and room.startswith("!")):
+                continue
+            if not self._api.is_mine(user):
+                continue
+            if not await self._leave(user, room):
+                failed += 1
+                continue
+            try:
+                await self._api.http_client.post_json_get_json(
+                    self._config.removal_done_url,
+                    {"userId": user, "roomId": room},
+                    headers=headers,
+                )
+                done += 1
+            except Exception as e:  # noqa: BLE001 - confirmed again next time (the leave is a no-op)
+                logger.warning("Circles removal confirmation failed (%s)", type(e).__name__)
+        if done or failed:
+            logger.info("Circles removals: %d left, %d to try again", done, failed)
+
+    async def _leave(self, user: str, room: str) -> bool:
+        """The person's own leave; True once they are out of the room."""
+        try:
+            await self._api.update_room_membership(
+                sender=user, target=user, room_id=room, new_membership="leave"
+            )
+            return True
+        except Exception as e:  # noqa: BLE001 - maybe they had already left
+            error = type(e).__name__
+        try:
+            state = await self._api.get_room_state(room, [("m.room.member", user)])
+            ev = state.get(("m.room.member", user)) if isinstance(state, Mapping) else None
+            membership = _content(ev).get("membership") if ev is not None else None
+        except Exception:  # noqa: BLE001 - unknown: try again later
+            membership = "join"
+        if membership not in ("join", "invite", "knock"):
+            return True
+        logger.warning("Circles removal leave failed (%s); tried again later", error)
+        return False
 
     async def on_new_event(self, event: Any, state_events: Any) -> None:
         """Reports a call membership change (Chat API 0.5.0) or the callee's decline of a ring
