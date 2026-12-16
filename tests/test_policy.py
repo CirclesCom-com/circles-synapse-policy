@@ -62,6 +62,7 @@ class FakeApi:
 
     def looping_background_call(self, f, msec, *args, desc=None, run_on_all_instances=False):
         self.looping = (f, msec, desc, run_on_all_instances)
+        self.loopings = getattr(self, "loopings", []) + [self.looping]
 
     async def sleep(self, seconds):
         self.slept = getattr(self, "slept", []) + [seconds]
@@ -814,3 +815,161 @@ class CallRoomOverrideTest(unittest.TestCase):
         )
         (_, sent, _), = api.http_client.calls
         self.assertEqual(sent["config"]["power_level_content_override"], {"events": {"m.room.name": 0}})
+
+
+REMOVALS_URL = "http://api:3000/internal/chat/v1/removals"
+DONE_URL = "http://api:3000/internal/chat/v1/removals/done"
+
+
+class CodesTest(unittest.TestCase):
+    """0.9.0: the services name the refusal's code (Chat API 0.11.0, decision 42)."""
+
+    def test_a_room_closed_by_a_freeze_is_refused_with_chat_closed(self):
+        policy, _, _ = ClosedTeamTest().make(
+            closed={"roomIds": ["!room", "!dm"], "codes": {"!room": "team_closed", "!dm": "chat_closed"}},
+            answer={"allow": True},
+        )
+        dm = StateEvent("m.room.message", "", B, {"body": "hi"}, room_id="!dm")
+        self.assertEqual(ClosedTeamTest().refused(policy, dm, team()), "chat_closed")
+        self.assertEqual(ClosedTeamTest().refused(policy, Message(B), team()), "team_closed")
+        self.assertEqual(
+            asyncio.run(policy.user_may_join_room(C, "!dm", True)),
+            (FORBIDDEN, {"circles_code": "chat_closed"}),
+        )
+        self.assertEqual(
+            asyncio.run(policy.user_may_invite(A, C, "!dm")),
+            (FORBIDDEN, {"circles_code": "chat_closed"}),
+        )
+
+    def test_an_unknown_or_missing_code_falls_back_to_team_closed(self):
+        for codes in ({"!room": "whatever"}, {"!room": 3}, "chat_closed", None):
+            with self.subTest(codes=codes):
+                closed = {"roomIds": ["!room"]} if codes is None else {"roomIds": ["!room"], "codes": codes}
+                policy, _, _ = ClosedTeamTest().make(closed=closed)
+                self.assertEqual(ClosedTeamTest().refused(policy, Message(B), team()), "team_closed")
+
+    def test_a_frozen_sender_is_refused_with_account_frozen(self):
+        policy, _ = PolicyTest().with_sender_check(answer={"allow": False, "code": "account_frozen"})
+        self.assertEqual(
+            asyncio.run(policy.check_event_for_spam(Event(sender=A))),
+            (FORBIDDEN, {"circles_code": "account_frozen"}),
+        )
+
+    def test_a_sender_without_or_with_an_unknown_code_gets_tenant_read_only(self):
+        for answer in ({"allow": False}, {"allow": False, "code": "nope"}):
+            with self.subTest(answer=answer):
+                policy, _ = PolicyTest().with_sender_check(answer=answer)
+                self.assertEqual(
+                    asyncio.run(policy.check_event_for_spam(Event(sender=A))),
+                    (FORBIDDEN, {"circles_code": "tenant_read_only"}),
+                )
+
+
+class RemovalHttp(FakeHttp):
+    def __init__(self, removals, fail_done=False):
+        super().__init__(answer={})
+        self.removals, self.fail_done = removals, fail_done
+
+    async def get_json(self, uri, args=None, headers=None):
+        self.calls.append((uri, None, headers))
+        return self.removals
+
+    async def post_json_get_json(self, uri, body, headers=None):
+        self.calls.append((uri, body, headers))
+        if self.fail_done:
+            raise RuntimeError("down")
+        return {}
+
+
+class RemovalApi(FakeApi):
+    """The module API's update_room_membership and get_room_state, as far as removals use them."""
+
+    def __init__(self, http, joined=(), fail=()):
+        super().__init__(http)
+        self.joined, self.fail, self.memberships = set(joined), set(fail), []
+
+    async def update_room_membership(self, sender, target, room_id, new_membership, content=None):
+        if (target, room_id) in self.fail:
+            raise RuntimeError("refused")
+        self.memberships.append((sender, target, room_id, new_membership))
+        self.joined.discard((target, room_id))
+
+    async def get_room_state(self, room_id, types):
+        (_, user), = types
+        if (user, room_id) in self.joined:
+            return {("m.room.member", user): StateEvent("m.room.member", user, user, {"membership": "join"})}
+        return {("m.room.member", user): StateEvent("m.room.member", user, user, {"membership": "leave"})}
+
+
+class RemovalsTest(unittest.TestCase):
+    """0.9.0: a removed person leaves the Teams where they were an ordinary member, at once,
+    server-side (brief for stream A of 16 Dec 2026, 17:08)."""
+
+    def make(self, removals, joined=(), fail=(), fail_done=False, **raw):
+        http = RemovalHttp(removals, fail_done=fail_done)
+        api = RemovalApi(http, joined=joined, fail=fail)
+        config = CirclesPolicy.parse_config(
+            {**RAW, "removals_url": REMOVALS_URL, "removal_done_url": DONE_URL, **raw}
+        )
+        return CirclesPolicy(config, api), api
+
+    def done(self, api):
+        return [body for uri, body, _ in api.http_client.calls if uri == DONE_URL]
+
+    def test_registers_the_minutely_pass_on_one_instance(self):
+        policy, api = self.make({"removals": []})
+        f, msec, desc, everywhere = api.looping
+        self.assertEqual((f, msec, desc, everywhere), (policy._process_removals, 60000, "circles_removals", False))
+
+    def test_the_person_writes_their_own_leave_and_it_is_confirmed(self):
+        removals = {"removals": [{"userId": B, "roomId": "!team"}]}
+        policy, api = self.make(removals, joined={(B, "!team")})
+        asyncio.run(policy._process_removals())
+        # A real leave by the person (sender = target): the others see "has left", and Matrix's
+        # history visibility keeps everything posted afterwards from them.
+        self.assertEqual(api.memberships, [(B, B, "!team", "leave")])
+        self.assertEqual(self.done(api), [{"userId": B, "roomId": "!team"}])
+        (uri, _, headers), = [c for c in api.http_client.calls if c[0] == REMOVALS_URL]
+        self.assertEqual(headers, {"Authorization": [f"Bearer {RAW['token']}"]})
+
+    def test_a_person_who_already_left_is_confirmed_without_a_leave(self):
+        removals = {"removals": [{"userId": B, "roomId": "!team"}]}
+        policy, api = self.make(removals, fail={(B, "!team")})
+        asyncio.run(policy._process_removals())
+        self.assertEqual(api.memberships, [])
+        self.assertEqual(self.done(api), [{"userId": B, "roomId": "!team"}])
+
+    def test_a_failed_leave_while_still_joined_is_tried_again_later(self):
+        removals = {"removals": [{"userId": B, "roomId": "!team"}]}
+        policy, api = self.make(removals, joined={(B, "!team")}, fail={(B, "!team")})
+        asyncio.run(policy._process_removals())
+        self.assertEqual(self.done(api), [])
+
+    def test_remote_users_and_malformed_entries_are_skipped(self):
+        removals = {"removals": [
+            {"userId": "@x:elsewhere.example", "roomId": "!team"},
+            {"userId": B, "roomId": "no-room"},
+            {"userId": 1, "roomId": "!team"},
+            "junk",
+        ]}
+        policy, api = self.make(removals)
+        asyncio.run(policy._process_removals())
+        self.assertEqual((api.memberships, self.done(api)), ([], []))
+        for bad in (None, {"removals": "x"}, ["!team"]):
+            api.http_client.removals = bad
+            asyncio.run(policy._process_removals())
+        self.assertEqual(self.done(api), [])
+
+    def test_a_failed_confirmation_is_logged_and_the_pass_goes_on(self):
+        removals = {"removals": [{"userId": B, "roomId": "!a"}, {"userId": C, "roomId": "!b"}]}
+        policy, api = self.make(removals, joined={(B, "!a"), (C, "!b")}, fail_done=True)
+        asyncio.run(policy._process_removals())
+        self.assertEqual([m[1] for m in api.memberships], [B, C])
+
+    def test_both_urls_or_none(self):
+        with self.assertRaises(ValueError):
+            CirclesPolicy.parse_config({**RAW, "removals_url": REMOVALS_URL})
+        with self.assertRaises(ValueError):
+            CirclesPolicy.parse_config({**RAW, "removals_url": "ftp://x", "removal_done_url": DONE_URL})
+        policy, api = PolicyTest().make(answer={"allow": True})
+        self.assertFalse(hasattr(api, "loopings"))

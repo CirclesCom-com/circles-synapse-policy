@@ -42,6 +42,18 @@ Every event of a local user, invites and joins included, is refused with `M_FORB
 refused without it. If the list can't be fetched, the last one is kept (none before the first answer); a
 payment that reopens the organisation reopens its Teams with the next fetch.
 
+Refusal codes and removals (0.9.0; Circles Chat API 0.11.0, decision 42): the closed-rooms answer
+may carry a code per room (`codes`: `team_closed`, or `chat_closed` for a 1on1 or Team closed
+because of a frozen account), and the sender check a `code` (`tenant_read_only` or
+`account_frozen`); the module passes them on as `circles_code` (unknown codes fall back to
+`team_closed` and `tenant_read_only`). With `removals_url` and `removal_done_url` set, a person
+removed from an organisation leaves the Teams where they were an ordinary member at once: the
+module fetches the open removals every minute (on one instance), writes each person's own leave
+through the module API (`update_room_membership`, so the others see the usual "has left" line and
+Matrix keeps everything posted later from the person) and confirms it. A removal whose person is
+no longer in the room is confirmed too; a failed leave is tried again a minute later. Only local
+users are handled.
+
 Disbanded Teams (Circles Chat API 0.6.0): a Team admin's app disbands a Team with one state event
 `com.circlescom.team.disbanded` (state key `""`, content `{"by": <Matrix ID>, "ts": <ms>}`)
 instead of removing everyone. Synapse's `check_event_allowed` callback then refuses every new
@@ -74,6 +86,8 @@ modules:
       room_create_check_url: http://api:3000/internal/chat/v1/room-create-check  # optional
       join_check_url: http://api:3000/internal/chat/v1/join-check  # optional
       closed_teams_url: http://api:3000/internal/chat/v1/closed-teams  # optional
+      removals_url: http://api:3000/internal/chat/v1/removals  # optional, with removal_done_url
+      removal_done_url: http://api:3000/internal/chat/v1/removals/done
       token: <shared secret, at least 32 characters>
 ```
 
