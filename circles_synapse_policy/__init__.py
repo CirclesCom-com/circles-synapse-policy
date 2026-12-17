@@ -81,6 +81,13 @@ client); an event from another server is refused without it. If the list
 can't be fetched, the last one is kept (none before the first answer); a payment that reopens the
 organisation reopens its Teams with the next fetch.
 
+Read-only senders, beyond messages (0.10.0): the same sender check also refuses a ring
+(``rtc.notification``, MSC4075, and its older ``call.notify``), joining a call (a MatrixRTC call
+membership with content; leaving with an empty one stays allowed) and ``user_may_create_room``
+(a new chat, Team or call room), with the same ``circles_code``. Decision 41's frozen
+organisation and decision 42's frozen account are read-only, calls included; the services
+already refuse such a sender a LiveKit token.
+
 Refusal codes and removals (0.9.0; Circles Chat API 0.11.0, decision 42): the closed-rooms answer
 may carry a code per room (``codes``: ``team_closed`` for a Team whose contract ended,
 ``chat_closed`` for a 1on1 or Team closed because of a frozen account), and the sender check a
@@ -106,7 +113,7 @@ from typing import Any, Callable, Literal, Optional, Union
 
 logger = logging.getLogger(__name__)
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 
 #: Event types that count as sending a message.
 MESSAGE_TYPES = frozenset(
@@ -116,6 +123,15 @@ MESSAGE_TYPES = frozenset(
 SENDER_TTL = 60.0
 #: MatrixRTC call membership state events (MSC3401/MSC4143 and the stable name).
 CALL_MEMBER_TYPES = frozenset({"org.matrix.msc3401.call.member", "m.call.member"})
+#: MatrixRTC rings and call notifications (MSC4075, its older ``call.notify`` and the stable names).
+RING_TYPES = frozenset(
+    {
+        "org.matrix.msc4075.rtc.notification",
+        "m.rtc.notification",
+        "org.matrix.msc4075.call.notify",
+        "m.call.notify",
+    }
+)
 #: MatrixRTC declines of a ring (MSC4310 and the stable name).
 CALL_DECLINE_TYPES = frozenset({"org.matrix.msc4310.rtc.decline", "m.rtc.decline"})
 #: Waits before each retry of a failed call report, in seconds (about 15 s in all, so a restart of
@@ -278,6 +294,12 @@ class CirclesPolicy:
     ) -> Union[Literal["NOT_SPAM"], Any]:
         """One 1on1 per pair (spec decision 30) and call rooms (Chat API 0.8.0); see the module's
         docstring."""
+        # 0.10.0: a read-only sender (unpaid organisation, frozen account) starts no chat and no
+        # call room, as they send no message.
+        if self._config.sender_check_url:
+            allowed, code = await self._sender(user_id)
+            if not allowed:
+                return (FORBIDDEN, {"circles_code": code})
         call_room = call_room_config(room_config)
         if call_room is not None:
             return await self._call_room_allowed(user_id, call_room)
@@ -346,7 +368,7 @@ class CirclesPolicy:
         return None
 
     async def check_event_for_spam(self, event: Any) -> Union[Literal["NOT_SPAM"], Any]:
-        if event.type not in MESSAGE_TYPES or getattr(event, "is_state", lambda: False)():
+        if not is_writing(event):
             return NOT_SPAM
         allowed, code = await self._sender(event.sender)
         if allowed:
@@ -598,6 +620,18 @@ def call_report(event: Any, state_events: Any) -> dict[str, Any]:
     if intent in CALL_INTENTS and _in_call(event, event.origin_server_ts):
         report["intent"] = intent
     return report
+
+
+def is_writing(event: Any) -> bool:
+    """What a read-only sender may not send (0.10.0): a message, a ring, or joining a call (a call
+    membership with content). Leaving a call (an empty membership), a decline, a leave and every
+    other event stay allowed."""
+    state = getattr(event, "is_state", lambda: False)()
+    if event.type in MESSAGE_TYPES or event.type in RING_TYPES:
+        return not state
+    if event.type in CALL_MEMBER_TYPES:
+        return state and bool(_content(event))
+    return False
 
 
 def _content(ev: Any) -> Mapping[str, Any]:

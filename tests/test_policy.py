@@ -973,3 +973,64 @@ class RemovalsTest(unittest.TestCase):
             CirclesPolicy.parse_config({**RAW, "removals_url": "ftp://x", "removal_done_url": DONE_URL})
         policy, api = PolicyTest().make(answer={"allow": True})
         self.assertFalse(hasattr(api, "loopings"))
+
+
+class ContentEvent(Event):
+    def __init__(self, type, content, state=False, sender="@a:circlescom.com"):
+        super().__init__(type, sender, state)
+        self.content = content
+
+
+class ReadOnlyBeyondMessagesTest(unittest.TestCase):
+    """0.10.0: a read-only sender rings no one, joins no call and starts no room."""
+
+    def refused(self, event, answer={"allow": False, "code": "account_frozen"}):
+        policy, _ = PolicyTest().with_sender_check(answer=answer)
+        return asyncio.run(policy.check_event_for_spam(event))
+
+    def test_a_ring_is_refused(self):
+        for kind in ("org.matrix.msc4075.rtc.notification", "m.rtc.notification", "m.call.notify"):
+            with self.subTest(kind=kind):
+                self.assertEqual(
+                    self.refused(ContentEvent(kind, {"notification_type": "ring"})),
+                    (FORBIDDEN, {"circles_code": "account_frozen"}),
+                )
+
+    def test_joining_a_call_is_refused_but_leaving_is_not(self):
+        join = ContentEvent("org.matrix.msc3401.call.member", {"application": "m.call"}, state=True)
+        self.assertEqual(
+            self.refused(join, {"allow": False}), (FORBIDDEN, {"circles_code": "tenant_read_only"})
+        )
+        leave = ContentEvent("org.matrix.msc3401.call.member", {}, state=True)
+        self.assertEqual(self.refused(leave), NOT_SPAM)
+        for event in (
+            ContentEvent("org.matrix.msc4310.rtc.decline", {"m.relates_to": {}}),
+            ContentEvent("m.room.member", {"membership": "leave"}, state=True),
+        ):
+            self.assertEqual(self.refused(event), NOT_SPAM)
+
+    def test_an_allowed_sender_still_calls(self):
+        join = ContentEvent("m.call.member", {"application": "m.call"}, state=True)
+        self.assertEqual(self.refused(join, {"allow": True}), NOT_SPAM)
+
+    def test_no_new_room_or_call_room(self):
+        policy, api = PolicyTest().with_sender_check(answer={"allow": False, "code": "account_frozen"})
+        for config in ({"preset": "private_chat"}, {"preset": "trusted_private_chat", "invite": ["@b:c"]}):
+            self.assertEqual(
+                asyncio.run(policy.user_may_create_room("@a:circlescom.com", config)),
+                (FORBIDDEN, {"circles_code": "account_frozen"}),
+            )
+        self.assertEqual([c[0] for c in api.http_client.calls], [SENDER_URL])
+
+    def test_room_creation_fails_open_and_needs_the_sender_check(self):
+        policy, _ = PolicyTest().with_sender_check(error=TimeoutError())
+        self.assertEqual(
+            asyncio.run(policy.user_may_create_room("@a:circlescom.com", {"preset": "private_chat"})),
+            NOT_SPAM,
+        )
+        plain, api = PolicyTest().make(answer={"allow": False})
+        self.assertEqual(
+            asyncio.run(plain.user_may_create_room("@a:circlescom.com", {"preset": "private_chat"})),
+            NOT_SPAM,
+        )
+        self.assertEqual(api.http_client.calls, [])
