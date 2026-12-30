@@ -74,6 +74,17 @@ still joined or invited; one that either of them has left, or that was deleted, 
 Teams and other rooms are not affected. If the lookup fails, the room is created (fail open).
 This rule needs no configuration.
 
+Unencrypted messages in encrypted rooms (0.11.0; Circles Chat API 0.13.0): with
+`refuse_plaintext: true`, Synapse's `check_event_allowed` callback refuses an `m.room.message`,
+`m.sticker` or poll event (`m.poll.start`, `m.poll.response`, `m.poll.end` and their
+`org.matrix.msc3381.poll.*` names) that is not a state event, from a local sender, in a room whose
+state has `m.room.encryption`, with `M_FORBIDDEN` and `"circles_code": "not_encrypted"`. The module
+raises the error itself, so Synapse doesn't log the event, and a refused event is never stored.
+Reactions, redactions, state events (membership, names, call membership, the disband marker),
+rings, declines and `com.circlescom.call.moved` still pass. The module logs nothing about it; it
+counts the refusals by event type only (`circles_policy_plaintext_refused_total{type}`, on
+Synapse's metrics port). Off by default.
+
 ## Configuration (homeserver.yaml)
 
 ```yaml
@@ -88,6 +99,7 @@ modules:
       closed_teams_url: http://api:3000/internal/chat/v1/closed-teams  # optional
       removals_url: http://api:3000/internal/chat/v1/removals  # optional, with removal_done_url
       removal_done_url: http://api:3000/internal/chat/v1/removals/done
+      refuse_plaintext: false  # optional (0.11.0): true refuses unencrypted messages in encrypted rooms
       token: <shared secret, at least 32 characters>
 ```
 

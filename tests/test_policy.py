@@ -1034,3 +1034,132 @@ class ReadOnlyBeyondMessagesTest(unittest.TestCase):
             NOT_SPAM,
         )
         self.assertEqual(api.http_client.calls, [])
+
+
+class FakeCounter:
+    def __init__(self):
+        self.counts = {}
+
+    def labels(self, type):
+        counter = self
+
+        class Child:
+            def inc(self):
+                counter.counts[type] = counter.counts.get(type, 0) + 1
+
+        return Child()
+
+
+def encrypted(state=None):
+    """A Team whose state has m.room.encryption (every Talk on Circles is encrypted from creation)."""
+    state = team() if state is None else state
+    state[("m.room.encryption", "")] = StateEvent(
+        "m.room.encryption", "", A, {"algorithm": "m.megolm.v1.aes-sha2"}
+    )
+    return state
+
+
+class PlainMessage:
+    def __init__(self, sender, type="m.room.message", content=None):
+        self.type, self.sender, self.room_id = type, sender, "!room"
+        self.content = Frozen(content or {"msgtype": "m.text", "body": "geheim 1234"})
+        self.origin_server_ts = 1700000002000
+
+
+class NotEncryptedTest(unittest.TestCase):
+    """0.11.0 (Chat API 0.13.0): unencrypted messages, stickers and polls are refused in encrypted
+    rooms, behind ``refuse_plaintext``."""
+
+    def make(self, **raw):
+        api = FakeApi(FakeHttp(answer={}))
+        return CirclesPolicy(CirclesPolicy.parse_config({**RAW, **raw}), api), api
+
+    def setUp(self):
+        import circles_synapse_policy as module
+
+        self.module, self.counter = module, FakeCounter()
+        self.saved, module.PLAINTEXT_REFUSED = module.PLAINTEXT_REFUSED, self.counter
+
+    def tearDown(self):
+        self.module.PLAINTEXT_REFUSED = self.saved
+
+    refused = ClosedTeamTest.refused
+
+    def test_off_by_default_and_only_a_boolean(self):
+        policy, _ = self.make()
+        self.assertIsNone(self.refused(policy, PlainMessage(B), encrypted()))
+        for bad in ("true", 1, None):
+            with self.subTest(value=bad), self.assertRaises(ValueError):
+                CirclesPolicy.parse_config({**RAW, "refuse_plaintext": bad})
+
+    def test_text_file_sticker_and_polls_are_refused(self):
+        policy, _ = self.make(refuse_plaintext=True)
+        for event in (
+            PlainMessage(B),
+            PlainMessage(B, content={"msgtype": "m.file", "body": "a.pdf", "url": "mxc://x/y"}),
+            PlainMessage(B, content={"msgtype": "m.notice", "body": "note"}),
+            PlainMessage(B, content={"body": "* edit", "m.new_content": {"body": "edit"}}),
+            PlainMessage(B, type="m.sticker", content={"body": "s", "url": "mxc://x/s"}),
+            PlainMessage(B, type="m.poll.start", content={}),
+            PlainMessage(B, type="org.matrix.msc3381.poll.start", content={}),
+            PlainMessage(B, type="m.poll.response", content={}),
+            PlainMessage(B, type="org.matrix.msc3381.poll.response", content={}),
+            PlainMessage(B, type="m.poll.end", content={}),
+            PlainMessage(B, type="org.matrix.msc3381.poll.end", content={}),
+        ):
+            with self.subTest(type=event.type, content=dict(event.content)):
+                self.assertEqual(self.refused(policy, event, encrypted()), "not_encrypted")
+
+    def test_what_still_passes(self):
+        policy, _ = self.make(refuse_plaintext=True)
+        state = encrypted()
+        for event in (
+            Message(B),  # m.room.encrypted
+            Message(B, type="m.reaction"),
+            Message(B, type="m.room.redaction"),
+            Message(B, type="org.matrix.msc4075.rtc.notification"),
+            Message(B, type="m.rtc.notification"),
+            Message(B, type="org.matrix.msc4075.call.notify"),
+            Decline(B),
+            Decline(B, type="m.rtc.decline"),
+            Message(B, type="com.circlescom.call.moved"),
+            member(B, B, "leave"),
+            member(A, C, "invite"),
+            StateEvent("m.room.name", "", ADMIN, {"name": "New"}),
+            call_event(B, "D1"),
+            disband(ADMIN),
+            StateEvent("m.room.message", "", ADMIN, {"body": "a state event of that type"}),
+        ):
+            with self.subTest(type=event.type):
+                self.assertIsNone(self.refused(policy, event, state))
+        self.assertEqual(self.counter.counts, {})
+
+    def test_only_in_encrypted_rooms_and_only_local_senders(self):
+        policy, _ = self.make(refuse_plaintext=True)
+        self.assertIsNone(self.refused(policy, PlainMessage(B), team()))
+        self.assertIsNone(self.refused(policy, PlainMessage(B), {}))
+        remote = PlainMessage("@x:elsewhere.example")
+        self.assertEqual(asyncio.run(policy.check_event_allowed(remote, encrypted())), (True, None))
+
+    def test_counted_by_type_only(self):
+        policy, _ = self.make(refuse_plaintext=True)
+        for event in (PlainMessage(B), PlainMessage(C), PlainMessage(B, type="m.sticker", content={})):
+            self.refused(policy, event, encrypted())
+        self.assertEqual(self.counter.counts, {"m.room.message": 2, "m.sticker": 1})
+
+    def test_a_refused_text_appears_in_no_log_and_not_in_the_error(self):
+        policy, _ = self.make(refuse_plaintext=True)
+        with self.assertNoLogs("circles_synapse_policy", level="DEBUG"):
+            with self.assertRaises(SynapseError) as raised:
+                asyncio.run(policy.check_event_allowed(PlainMessage(B), encrypted()))
+        e = raised.exception
+        text = " ".join(map(str, (e, e.msg, e.additional_fields)))
+        for secret in ("geheim", "1234", "!room", B):
+            self.assertNotIn(secret, text)
+        self.assertEqual(e.additional_fields, {"circles_code": "not_encrypted"})
+
+    def test_a_closed_team_keeps_its_own_code(self):
+        policy, api = self.make(refuse_plaintext=True, closed_teams_url=CLOSED_URL)
+        api.http_client = ClosedHttp({"roomIds": ["!room"]})
+        asyncio.run(policy._refresh_closed())
+        self.assertEqual(self.refused(policy, PlainMessage(B), encrypted()), "team_closed")
