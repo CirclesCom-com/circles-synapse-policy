@@ -100,6 +100,15 @@ leave through the module API (``update_room_membership``, sender and target the 
 others see the usual "has left" line and Matrix stops the person from reading anything later), and
 confirms it. A removal whose person is no longer in the room is confirmed too; one that fails while
 they still are is tried again a minute later. Only local users are handled.
+
+Unencrypted messages in encrypted rooms (0.11.0, Chat API 0.13.0): with ``refuse_plaintext: true``,
+an ``m.room.message``, ``m.sticker`` or poll event that is not a state event, from a local sender,
+in a room whose state has ``m.room.encryption``, is refused: ``check_event_allowed`` raises
+``M_FORBIDDEN`` with ``"circles_code": "not_encrypted"``. Raising (rather than returning False)
+keeps Synapse from logging the event, and a refused event is never stored. Reactions, redactions,
+state events (membership, names, call membership, the disband marker), rings, declines and
+``call.moved`` still pass. The module logs nothing about it; it only counts the refusals by event
+type (``circles_policy_plaintext_refused_total``, no room, sender or content). Off by default.
 """
 
 from __future__ import annotations
@@ -113,7 +122,7 @@ from typing import Any, Callable, Literal, Optional, Union
 
 logger = logging.getLogger(__name__)
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 
 #: Event types that count as sending a message.
 MESSAGE_TYPES = frozenset(
@@ -132,6 +141,21 @@ RING_TYPES = frozenset(
         "m.call.notify",
     }
 )
+#: Events that must be encrypted in an encrypted room (0.11.0): messages, stickers, polls.
+PLAINTEXT_TYPES = frozenset(
+    {
+        "m.room.message",
+        "m.sticker",
+        "m.poll.start",
+        "org.matrix.msc3381.poll.start",
+        "m.poll.response",
+        "org.matrix.msc3381.poll.response",
+        "m.poll.end",
+        "org.matrix.msc3381.poll.end",
+    }
+)
+#: The refusal of such an event (Chat API 0.13.0).
+NOT_ENCRYPTED = "not_encrypted"
 #: MatrixRTC declines of a ring (MSC4310 and the stable name).
 CALL_DECLINE_TYPES = frozenset({"org.matrix.msc4310.rtc.decline", "m.rtc.decline"})
 #: Waits before each retry of a failed call report, in seconds (about 15 s in all, so a restart of
@@ -183,6 +207,17 @@ except ImportError:  # pragma: no cover - only without Synapse
             self.code, self.msg, self.errcode = code, msg, errcode
             self.additional_fields = additional_fields or {}
 
+try:  # Synapse serves the default registry on its metrics port; the tests run without it.
+    from prometheus_client import Counter
+
+    PLAINTEXT_REFUSED: Any = Counter(
+        "circles_policy_plaintext_refused",
+        "Unencrypted events refused in encrypted rooms, by event type (no room, sender or content)",
+        ["type"],
+    )
+except ImportError:  # pragma: no cover - only without prometheus_client
+    PLAINTEXT_REFUSED = None
+
 #: The refusal in a Team closed because its organisation's contract ended (Chat API 0.9.0).
 TEAM_CLOSED: Any = (FORBIDDEN, {"circles_code": "team_closed"})
 
@@ -206,6 +241,8 @@ class Config:
     #: e.g. http://api:3000/internal/chat/v1/removals and .../removals/done (0.9.0); both or none
     removals_url: Optional[str] = None
     removal_done_url: Optional[str] = None
+    #: refuse unencrypted messages, stickers and polls in encrypted rooms (0.11.0); off by default
+    refuse_plaintext: bool = False
 
 
 class CirclesPolicy:
@@ -269,7 +306,10 @@ class CirclesPolicy:
             raise ValueError(
                 "circles_synapse_policy: removals_url and removal_done_url go together"
             )
-        return Config(check_url=url, token=token, **optional)
+        refuse_plaintext = raw.get("refuse_plaintext", False)
+        if not isinstance(refuse_plaintext, bool):
+            raise ValueError("circles_synapse_policy: refuse_plaintext must be true or false")
+        return Config(check_url=url, token=token, refuse_plaintext=refuse_plaintext, **optional)
 
     async def user_may_invite(
         self, inviter: str, invitee: str, room_id: str
@@ -414,6 +454,20 @@ class CirclesPolicy:
                     403, "This chat is closed", FORBIDDEN, additional_fields=refusal[1]
                 )
             return (False, None)
+        if (
+            self._config.refuse_plaintext
+            and is_plaintext_in_encrypted_room(event, state_events)
+            and self._api.is_mine(event.sender)
+        ):
+            if PLAINTEXT_REFUSED is not None:
+                PLAINTEXT_REFUSED.labels(type=event.type).inc()
+            # No content, room or sender in the message: Synapse logs it with the request.
+            raise SynapseError(
+                403,
+                "Messages in this chat must be encrypted",
+                FORBIDDEN,
+                additional_fields={"circles_code": NOT_ENCRYPTED},
+            )
         try:
             return (disband_allows(event, state_events), None)
         except Exception as e:  # noqa: BLE001 - a malformed room never stops Synapse
@@ -658,6 +712,16 @@ def _power(sender: str, entries: Mapping[Any, Any]) -> float:
     if level is None:
         level = levels.get("users_default", 0)
     return level if isinstance(level, (int, float)) else 0
+
+
+def is_plaintext_in_encrypted_room(event: Any, state_events: Any) -> bool:
+    """A message, sticker or poll event that isn't a state event, in a room whose state has
+    ``m.room.encryption`` (0.11.0)."""
+    if getattr(event, "type", None) not in PLAINTEXT_TYPES:
+        return False
+    if getattr(event, "state_key", None) is not None:
+        return False
+    return bool(state_events) and ("m.room.encryption", "") in state_events
 
 
 def is_own_leave(event: Any) -> bool:
